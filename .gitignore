@@ -10,6 +10,9 @@ rust/target/
 *.apk
 *.aab
 keystore.properties
+*.p12
+*.jks
+*.keystore
 .idea/
 *.iml
 .DS_Store

@@ -29,9 +29,11 @@ Ultra-light Apple TV (**tvOS 27 Liquid Glass**) launcher for **Android TV / Goog
 
 ## Installation
 
-1. Download `z-launcher-v0.2.0-alpha-universal.apk` from the [Releases](https://github.com/eduzapa/z-launcher/releases) page and install it on your TV / box (e.g., via ADB `adb install -r z-launcher-v0.2.0-alpha-universal.apk` or a file manager/Downloader).
+1. Download the universal APK from the [Releases](https://github.com/eduzapa/z-launcher/releases) page and install it on your TV / box using a file manager or ADB.
 2. *(Optional, for live video wallpapers)* Install [Aerial Views](https://github.com/theothernt/AerialViews).
 3. *(To make the remote's Home button open Z-Launcher on Google TV / Android TV without ADB)* Open **Z-Launcher** → press **Up** to open **Control Center** → **Launcher por defecto** → enable **Z-Launcher (Botón Home)** in Accessibility.
+
+The first release signed with the distribution key is `0.3.0-alpha`. If you installed `0.2.0-alpha` or an earlier debug-signed build, uninstall it before installing the distribution-signed APK. This one-time reinstall clears local settings. Later GitHub releases signed with the distribution key can be installed from the launcher's Control Center.
 
 ## Architecture
 
@@ -48,7 +50,13 @@ source scripts/env.sh
 ./gradlew :app:assembleRelease
 ```
 
-The universal dual-ABI APK is generated at `app/build/outputs/apk/release/app-release.apk`.
+The universal dual-ABI APK is generated under `app/build/outputs/apk/release/`. Without signing credentials the release build produces `app-release-unsigned.apk`.
+
+### Sign a GitHub release
+
+Gradle loads distribution signing credentials from `~/.config/z-launcher/signing/keystore.properties`. To use another location, pass `-PzLauncherSigningProperties=/path/to/keystore.properties`. The file needs `storeFile` (an absolute path or a path relative to the properties file), `keyAlias`, and `storePassword`. Gradle uses a PKCS#12 keystore and defaults `keyPassword` to `storePassword`.
+
+Keep the keystore and credentials outside the repository and back them up securely. Sign every GitHub release with the same key. Verify the signed `app-release.apk` with `apksigner verify --print-certs` before uploading it as `z-launcher-v<version>-universal.apk`. Android requires a compatible signature to install an update over an existing copy.
 
 ## License & Credits
 

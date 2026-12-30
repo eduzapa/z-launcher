@@ -1,7 +1,22 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.parcelize")
+}
+
+val signingPropertiesOverride = providers.gradleProperty("zLauncherSigningProperties")
+val signingPropertiesFile = signingPropertiesOverride
+    .map { rootProject.file(it) }
+    .getOrElse(file("${System.getProperty("user.home")}/.config/z-launcher/signing/keystore.properties"))
+val releaseSigningProperties = if (signingPropertiesFile.isFile) {
+    Properties().apply { signingPropertiesFile.inputStream().use(::load) }
+} else {
+    require(!signingPropertiesOverride.isPresent) {
+        "Z-Launcher signing properties file does not exist: $signingPropertiesFile"
+    }
+    null
 }
 
 android {
@@ -13,12 +28,26 @@ android {
         applicationId = "com.eduzapa.zlauncher"
         minSdk = 30
         targetSdk = 34
-        versionCode = 2
-        versionName = "0.2.0-alpha"
+        versionCode = 3
+        versionName = "0.3.0-alpha"
     }
 
     buildFeatures {
         aidl = true
+    }
+
+    val distributionSigning = releaseSigningProperties?.let { properties ->
+        signingConfigs.create("distribution") {
+            fun setting(name: String): String = requireNotNull(properties.getProperty(name)?.takeIf(String::isNotBlank)) {
+                "Missing $name in $signingPropertiesFile"
+            }
+
+            storeFile = signingPropertiesFile.parentFile.resolve(setting("storeFile"))
+            storeType = "PKCS12"
+            keyAlias = setting("keyAlias")
+            storePassword = setting("storePassword")
+            keyPassword = properties.getProperty("keyPassword", storePassword)
+        }
     }
 
     buildTypes {
@@ -28,7 +57,7 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
             )
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = distributionSigning
         }
         debug {
             isDebuggable = true

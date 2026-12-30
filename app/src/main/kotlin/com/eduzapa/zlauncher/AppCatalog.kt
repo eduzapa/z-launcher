@@ -166,15 +166,56 @@ class AppCatalog(
         return resolved?.activityInfo?.packageName
     }
 
+    fun isAerialViewsInstalled(): Boolean = runCatching {
+        val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.getApplicationInfo(
+                AerialVideoController.PACKAGE_NAME,
+                PackageManager.ApplicationInfoFlags.of(0L),
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            pm.getApplicationInfo(AerialVideoController.PACKAGE_NAME, 0)
+        }
+        info.enabled
+    }.getOrDefault(false)
+
+    fun openAerialViewsStore(): Boolean {
+        val pkg = AerialVideoController.PACKAGE_NAME
+        val marketUri = Uri.parse("market://details?id=$pkg")
+        val playWebUri = Uri.parse("https://play.google.com/store/apps/details?id=$pkg")
+        val candidates = listOf(
+            "PlayStore(market)" to Intent(Intent.ACTION_VIEW, marketUri).setPackage(PLAY_STORE_PACKAGE),
+            "PlayStore(https)" to Intent(Intent.ACTION_VIEW, playWebUri).setPackage(PLAY_STORE_PACKAGE),
+            "Market" to Intent(Intent.ACTION_VIEW, marketUri),
+            "PlayStore(web)" to Intent(Intent.ACTION_VIEW, playWebUri),
+            "GitHub(web)" to Intent(Intent.ACTION_VIEW, Uri.parse(AERIAL_VIEWS_GITHUB_URL)),
+        )
+        for ((name, intent) in candidates) {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            val launched = runCatching {
+                context.startActivity(intent)
+                Log.i(TAG, "Opened Aerial Views store link via $name")
+                true
+            }.onFailure {
+                Log.w(TAG, "Failed to open Aerial Views via $name", it)
+            }.getOrDefault(false)
+            if (launched) return true
+        }
+        return false
+    }
+
     fun isDefaultLauncher(): Boolean =
         resolvedHomePackage() == context.packageName || HomeAccessibilityService.isEnabled(context)
 
+    fun usesAccessibilityHomeOverride(): Boolean {
+        val currentHome = resolvedHomePackage()
+        return currentHome in HomeAccessibilityService.STOCK_HOME_PACKAGES ||
+            currentHome == HomeAccessibilityService.SETUP_WRAITH_PACKAGE
+    }
+
     @Suppress("DEPRECATION")
     fun openDefaultLauncherSettings(activity: Activity, requestCode: Int): Boolean {
-        val currentHome = resolvedHomePackage()
-        val stockOverride = currentHome in HomeAccessibilityService.STOCK_HOME_PACKAGES ||
-            currentHome == HomeAccessibilityService.SETUP_WRAITH_PACKAGE
-        if (stockOverride) {
+        if (usesAccessibilityHomeOverride()) {
             openAccessibilitySettings()
             return false
         }
@@ -395,6 +436,8 @@ class AppCatalog(
     companion object {
         private const val TAG = "ZLauncher"
         private const val PROJECTIVY_PACK = "dev.projectivy.blueprint.app"
+        private const val PLAY_STORE_PACKAGE = "com.android.vending"
+        private const val AERIAL_VIEWS_GITHUB_URL = "https://github.com/theothernt/AerialViews/releases"
         private const val DOCK_COLS = 6
         private const val BANNER_MAX_W = 292
         private const val BANNER_MAX_H = 176

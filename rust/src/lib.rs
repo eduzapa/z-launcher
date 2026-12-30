@@ -1,6 +1,7 @@
 mod engine;
 mod gl;
 mod math;
+mod onboarding;
 mod renderer;
 mod shaders;
 mod text;
@@ -8,7 +9,7 @@ mod text;
 use std::slice;
 
 use jni::objects::{JByteArray, JByteBuffer, JClass, JObjectArray, JString};
-use jni::sys::{jboolean, jint, jlong, jobjectArray, jstring, JNI_FALSE, JNI_TRUE};
+use jni::sys::{jboolean, jfloat, jint, jlong, jobjectArray, jstring, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 use log::{info, LevelFilter};
 
@@ -102,16 +103,77 @@ pub extern "system" fn Java_com_eduzapa_zlauncher_NativeBridge_nativeSetPrefs(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_eduzapa_zlauncher_NativeBridge_nativeSetAerialInstalled(
+    _env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    installed: jboolean,
+) {
+    if let Some(engine) = unsafe { engine_ref(handle) } {
+        engine.set_aerial_installed(installed == JNI_TRUE);
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_eduzapa_zlauncher_NativeBridge_nativeSetOnboardingActive(
+    _env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    active: jboolean,
+) {
+    if let Some(engine) = unsafe { engine_ref(handle) } {
+        engine.set_onboarding_active(active == JNI_TRUE);
+    }
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_eduzapa_zlauncher_NativeBridge_nativeSetDeviceStatus(
     _env: JNIEnv,
     _cls: JClass,
     handle: jlong,
     is_default_launcher: jboolean,
+    uses_accessibility_override: jboolean,
     display_hz: jint,
 ) {
     if let Some(engine) = unsafe { engine_ref(handle) } {
-        engine.set_device_status(is_default_launcher == JNI_TRUE, display_hz);
+        engine.set_device_status(
+            is_default_launcher == JNI_TRUE,
+            uses_accessibility_override == JNI_TRUE,
+            display_hz,
+        );
     }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_eduzapa_zlauncher_NativeBridge_nativeSetAppVersion(
+    mut env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    version_name: JString,
+) {
+    let Some(engine) = (unsafe { engine_ref(handle) }) else {
+        return;
+    };
+    let version: String = env.get_string(&version_name).map(Into::into).unwrap_or_default();
+    engine.set_app_version(version);
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_eduzapa_zlauncher_NativeBridge_nativeSetUpdateStatus(
+    mut env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    state: jint,
+    version_name: JString,
+    subtitle: JString,
+    progress: jfloat,
+) {
+    let Some(engine) = (unsafe { engine_ref(handle) }) else {
+        return;
+    };
+    let version: String = env.get_string(&version_name).map(Into::into).unwrap_or_default();
+    let sub: String = env.get_string(&subtitle).map(Into::into).unwrap_or_default();
+    engine.set_update_status(state, version, sub, progress);
 }
 
 #[no_mangle]
@@ -123,6 +185,17 @@ pub extern "system" fn Java_com_eduzapa_zlauncher_NativeBridge_nativeGetAerialIn
     unsafe { engine_ref(handle) }
         .map(|e| e.get_aerial_interval_min())
         .unwrap_or(5)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_eduzapa_zlauncher_NativeBridge_nativeGetFocusPan(
+    _env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+) -> jfloat {
+    unsafe { engine_ref(handle) }
+        .map(|e| e.get_focus_pan())
+        .unwrap_or(0.0)
 }
 
 #[no_mangle]
@@ -254,19 +327,41 @@ pub extern "system" fn Java_com_eduzapa_zlauncher_NativeBridge_nativeSubmitTileI
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_eduzapa_zlauncher_NativeBridge_nativeSubmitDefaultWallpaper(
+pub extern "system" fn Java_com_eduzapa_zlauncher_NativeBridge_nativeSetWallpaperMode(
+    mut env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    source_mode: jint,
+    status_text: JString,
+    static_pack_count: jint,
+) {
+    let Some(engine) = (unsafe { engine_ref(handle) }) else {
+        return;
+    };
+    let status: String = env.get_string(&status_text).map(Into::into).unwrap_or_default();
+    engine.set_wallpaper_mode(source_mode, status, static_pack_count.max(1));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_eduzapa_zlauncher_NativeBridge_nativeSubmitStaticWallpaper(
     env: JNIEnv,
     _cls: JClass,
     handle: jlong,
     rgba: JByteArray,
     width: jint,
     height: jint,
+    crossfade: jboolean,
 ) {
     let Some(engine) = (unsafe { engine_ref(handle) }) else {
         return;
     };
     if let Ok(bytes) = env.convert_byte_array(rgba) {
-        engine.submit_default_wallpaper(bytes, width.max(1) as u32, height.max(1) as u32);
+        engine.submit_static_wallpaper(
+            bytes,
+            width.max(1) as u32,
+            height.max(1) as u32,
+            crossfade == JNI_TRUE,
+        );
     }
 }
 

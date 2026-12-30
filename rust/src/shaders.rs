@@ -70,12 +70,12 @@ void main() {
 
     vec4 acc = vec4(0.0);
 
-    // Exterior shadow: skipped entirely for interior pixels.
+    // Exterior shadow: symmetric diffuse falloff, skipped entirely for interior pixels.
     if (dist > -u_aa && u_shadow_alpha > 0.001 && u_shadow_blur > 0.1) {
         highp float sdist = rounded_box_sdf(p - vec2(0.0, u_shadow_drop_y), half_ext, r);
-        float sh = 1.0 - smoothstep(-u_shadow_blur * 0.15, u_shadow_blur, sdist);
+        float sh = 1.0 - smoothstep(-u_shadow_blur * 0.70, u_shadow_blur, sdist);
         float outside = smoothstep(-u_aa, u_aa, dist);
-        float sa = sh * sh * u_shadow_alpha * outside;
+        float sa = sh * sh * sh * u_shadow_alpha * outside;
         acc = vec4(0.0, 0.0, 0.0, sa);
     }
 
@@ -525,16 +525,16 @@ pub const TEXT_VERT: &str = r#"#version 300 es
 precision highp float;
 
 layout(location = 0) in vec2 a_pos;
+layout(location = 1) in vec2 a_uv;
 
 uniform vec2 u_canvas;
-uniform vec4 u_rect;    // x, y, w, h in virtual dp
-uniform vec4 u_uv_rect; // u0, v0, u_w, u_h in atlas
+uniform vec2 u_offset;
 
 out vec2 v_uv;
 
 void main() {
-    vec2 pos = u_rect.xy + a_pos * u_rect.zw;
-    v_uv = u_uv_rect.xy + a_pos * u_uv_rect.zw;
+    v_uv = a_uv;
+    vec2 pos = a_pos + u_offset;
     vec2 ndc = vec2(
         (pos.x / u_canvas.x) * 2.0 - 1.0,
         1.0 - (pos.y / u_canvas.y) * 2.0
@@ -587,5 +587,46 @@ out vec4 frag_color;
 
 void main() {
     frag_color = u_color;
+}
+"#;
+
+/// Ultra-cheap full-screen wallpaper shader with optional single-pass crossfade (zero SDF).
+pub const WALLPAPER_VERT: &str = r#"#version 300 es
+precision highp float;
+
+layout(location = 0) in vec2 a_pos;
+uniform vec4 u_uv_rect;
+out vec2 v_uv;
+out float v_norm_y;
+
+void main() {
+    v_uv = u_uv_rect.xy + a_pos * u_uv_rect.zw;
+    v_norm_y = a_pos.y;
+    gl_Position = vec4(a_pos.x * 2.0 - 1.0, 1.0 - a_pos.y * 2.0, 0.0, 1.0);
+}
+"#;
+
+pub const WALLPAPER_FRAG: &str = r#"#version 300 es
+precision mediump float;
+
+in vec2 v_uv;
+in float v_norm_y;
+uniform sampler2D u_tex0;
+uniform sampler2D u_tex1;
+uniform float u_blend;
+uniform float u_alpha;
+uniform float u_top_dim;
+uniform float u_dim_cutoff;
+
+out vec4 frag_color;
+
+void main() {
+    vec3 c = (u_blend > 0.001 && u_blend < 0.999)
+        ? mix(texture(u_tex0, v_uv).rgb, texture(u_tex1, v_uv).rgb, u_blend)
+        : texture(u_tex1, v_uv).rgb;
+    if (v_norm_y < u_dim_cutoff) {
+        c *= u_top_dim;
+    }
+    frag_color = vec4(c * u_alpha, u_alpha);
 }
 "#;

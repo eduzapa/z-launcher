@@ -28,8 +28,10 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlin.coroutines.resume
 import tv.projectivy.plugin.wallpaperprovider.api.Event
 import tv.projectivy.plugin.wallpaperprovider.api.IWallpaperProviderService
 import tv.projectivy.plugin.wallpaperprovider.api.WallpaperType
@@ -64,6 +66,8 @@ class AerialVideoController(
     private var consecutiveCopyFailures = 0
     private var pixelCopyDisabled = false
     private var loggedFirstCopy = false
+    private var copyInFlight = false
+    private var destroyed = false
 
     fun onStart() {
         started = true
@@ -113,8 +117,16 @@ class AerialVideoController(
     }
 
     fun onDestroy() {
+        destroyed = true
         onStop()
-        sampleBitmap.recycle()
+        if (!copyInFlight && !sampleBitmap.isRecycled) {
+            sampleBitmap.recycle()
+        }
+    }
+
+    fun clearCache() {
+        currentUri = null
+        pending.clear()
     }
 
     fun setRotationIntervalMin(minutes: Int) {
@@ -222,8 +234,10 @@ class AerialVideoController(
     private fun startSampler() {
         if (pixelCopyDisabled || sampleJob?.isActive == true) return
         sampleJob = scope.launch {
-            while (isActive && resumed && !gridCovering && videoRendering && !pixelCopyDisabled) {
-                requestBackdropCopy()
+            while (isActive && !destroyed && resumed && !gridCovering && videoRendering && !pixelCopyDisabled) {
+                if (!copyInFlight) {
+                    requestBackdropCopy()
+                }
                 delay(SAMPLE_INTERVAL_MS)
             }
         }
@@ -234,41 +248,60 @@ class AerialVideoController(
         sampleJob = null
     }
 
-    private fun requestBackdropCopy() {
+    private suspend fun requestBackdropCopy() {
+        if (destroyed || sampleBitmap.isRecycled || copyInFlight) return
         if (surfaceView.holder.surface?.isValid != true || surfaceView.width <= 0 || surfaceView.height <= 0) {
             return
         }
-        try {
-            PixelCopy.request(
-                surfaceView,
-                sampleBitmap,
-                { result ->
-                    if (result == PixelCopy.SUCCESS) {
-                        consecutiveCopyFailures = 0
-                        if (!loggedFirstCopy) {
-                            loggedFirstCopy = true
-                            Log.i(TAG, "PixelCopy backdrop sampling active (${SAMPLE_W}x${SAMPLE_H})")
+        val result = suspendCancellableCoroutine<Int?> { cont ->
+            copyInFlight = true
+            try {
+                PixelCopy.request(
+                    surfaceView,
+                    sampleBitmap,
+                    { copyResult ->
+                        copyInFlight = false
+                        if (destroyed) {
+                            if (!sampleBitmap.isRecycled) {
+                                sampleBitmap.recycle()
+                            }
+                            if (cont.isActive) cont.resume(null)
+                        } else if (cont.isActive) {
+                            cont.resume(copyResult)
                         }
-                        sampleBuffer.rewind()
-                        sampleBitmap.copyPixelsToBuffer(sampleBuffer)
-                        sampleBuffer.rewind()
-                        onBackdropFrame(sampleBuffer, SAMPLE_W, SAMPLE_H)
-                    } else {
-                        consecutiveCopyFailures++
-                        if (consecutiveCopyFailures >= MAX_COPY_FAILURES) {
-                            pixelCopyDisabled = true
-                            Log.w(TAG, "PixelCopy disabled after $consecutiveCopyFailures failures (last code=$result); using smoked-glass fallback")
-                            stopSampler()
-                        }
-                    }
-                },
-                mainHandler,
-            )
-        } catch (e: IllegalArgumentException) {
+                    },
+                    mainHandler,
+                )
+            } catch (e: IllegalArgumentException) {
+                copyInFlight = false
+                consecutiveCopyFailures++
+                if (consecutiveCopyFailures >= MAX_COPY_FAILURES) {
+                    pixelCopyDisabled = true
+                    Log.w(TAG, "PixelCopy unavailable: ${e.message}; using smoked-glass fallback")
+                    stopSampler()
+                }
+                if (cont.isActive) cont.resume(null)
+            }
+        } ?: return
+
+        if (destroyed || sampleBitmap.isRecycled || !resumed || gridCovering || !videoRendering || pixelCopyDisabled) {
+            return
+        }
+        if (result == PixelCopy.SUCCESS) {
+            consecutiveCopyFailures = 0
+            if (!loggedFirstCopy) {
+                loggedFirstCopy = true
+                Log.i(TAG, "PixelCopy backdrop sampling active (${SAMPLE_W}x${SAMPLE_H})")
+            }
+            sampleBuffer.rewind()
+            sampleBitmap.copyPixelsToBuffer(sampleBuffer)
+            sampleBuffer.rewind()
+            onBackdropFrame(sampleBuffer, SAMPLE_W, SAMPLE_H)
+        } else {
             consecutiveCopyFailures++
             if (consecutiveCopyFailures >= MAX_COPY_FAILURES) {
                 pixelCopyDisabled = true
-                Log.w(TAG, "PixelCopy unavailable: ${e.message}; using smoked-glass fallback")
+                Log.w(TAG, "PixelCopy disabled after $consecutiveCopyFailures failures (last code=$result); using smoked-glass fallback")
                 stopSampler()
             }
         }
@@ -300,7 +333,7 @@ class AerialVideoController(
         }
         val intent = Intent("tv.projectivy.plugin.WALLPAPER_PROVIDER").setComponent(
             ComponentName(
-                "com.neilturner.aerialviews",
+                PACKAGE_NAME,
                 "com.neilturner.aerialviews.services.projectivy.WallpaperProviderService",
             ),
         )
@@ -324,11 +357,12 @@ class AerialVideoController(
         }
     }
 
-    private companion object {
-        const val TAG = "ZLauncher"
-        const val SAMPLE_W = 160
-        const val SAMPLE_H = 90
-        const val SAMPLE_INTERVAL_MS = 400L
-        const val MAX_COPY_FAILURES = 5
+    companion object {
+        const val PACKAGE_NAME = "com.neilturner.aerialviews"
+        private const val TAG = "ZLauncher"
+        private const val SAMPLE_W = 160
+        private const val SAMPLE_H = 90
+        private const val SAMPLE_INTERVAL_MS = 400L
+        private const val MAX_COPY_FAILURES = 5
     }
 }

@@ -47,6 +47,9 @@ pub struct Renderer {
     solid_prog: GLuint,
     solid_loc: SolidLocs,
 
+    wallpaper_prog: GLuint,
+    wallpaper_loc: WallpaperLocs,
+
     raw_backdrop: Option<GlTexture>,
     blur_a: Option<FboTarget>,
     blur_b: Option<FboTarget>,
@@ -60,7 +63,9 @@ pub struct Renderer {
     pub blur_blend: f32,
     pub backdrop_upload_buf: Vec<u8>,
 
-    pub default_wallpaper: Option<GlTexture>,
+    pub wallpaper_prev: Option<GlTexture>,
+    pub wallpaper_curr: Option<GlTexture>,
+    pub wallpaper_blend: f32,
     pub tile_textures: HashMap<String, GlTexture>,
     pub atlas: TextAtlas,
     pub glyphs_prewarmed: bool,
@@ -163,8 +168,7 @@ struct BlurMixLocs {
 
 struct TextLocs {
     canvas: GLint,
-    rect: GLint,
-    uv_rect: GLint,
+    offset: GLint,
     atlas: GLint,
     color: GLint,
 }
@@ -173,6 +177,16 @@ struct SolidLocs {
     canvas: GLint,
     rect: GLint,
     color: GLint,
+}
+
+struct WallpaperLocs {
+    uv_rect: GLint,
+    tex0: GLint,
+    tex1: GLint,
+    blend: GLint,
+    alpha: GLint,
+    top_dim: GLint,
+    dim_cutoff: GLint,
 }
 
 pub struct SdfCardParams {
@@ -246,6 +260,7 @@ impl Renderer {
         let blur_mix_prog = compile_program(FULLSCREEN_VERT, BLUR_MIX_FRAG, "blur_mix")?;
         let text_prog = compile_program(TEXT_VERT, TEXT_FRAG, "text")?;
         let solid_prog = compile_program(SOLID_VERT, SOLID_FRAG, "solid")?;
+        let wallpaper_prog = compile_program(WALLPAPER_VERT, WALLPAPER_FRAG, "wallpaper")?;
 
         let sdf_loc = SdfLocs {
             canvas: uniform_loc(sdf_prog, "u_canvas"),
@@ -344,8 +359,7 @@ impl Renderer {
 
         let text_loc = TextLocs {
             canvas: uniform_loc(text_prog, "u_canvas"),
-            rect: uniform_loc(text_prog, "u_rect"),
-            uv_rect: uniform_loc(text_prog, "u_uv_rect"),
+            offset: uniform_loc(text_prog, "u_offset"),
             atlas: uniform_loc(text_prog, "u_atlas"),
             color: uniform_loc(text_prog, "u_color"),
         };
@@ -354,6 +368,16 @@ impl Renderer {
             canvas: uniform_loc(solid_prog, "u_canvas"),
             rect: uniform_loc(solid_prog, "u_rect"),
             color: uniform_loc(solid_prog, "u_color"),
+        };
+
+        let wallpaper_loc = WallpaperLocs {
+            uv_rect: uniform_loc(wallpaper_prog, "u_uv_rect"),
+            tex0: uniform_loc(wallpaper_prog, "u_tex0"),
+            tex1: uniform_loc(wallpaper_prog, "u_tex1"),
+            blend: uniform_loc(wallpaper_prog, "u_blend"),
+            alpha: uniform_loc(wallpaper_prog, "u_alpha"),
+            top_dim: uniform_loc(wallpaper_prog, "u_top_dim"),
+            dim_cutoff: uniform_loc(wallpaper_prog, "u_dim_cutoff"),
         };
 
         let blur_a = create_fbo_target(80, 45).ok();
@@ -390,6 +414,8 @@ impl Renderer {
             text_loc,
             solid_prog,
             solid_loc,
+            wallpaper_prog,
+            wallpaper_loc,
             raw_backdrop: None,
             blur_a,
             blur_b,
@@ -402,7 +428,9 @@ impl Renderer {
             blur_mix_dirty: false,
             blur_blend: 1.0,
             backdrop_upload_buf: Vec::new(),
-            default_wallpaper: None,
+            wallpaper_prev: None,
+            wallpaper_curr: None,
+            wallpaper_blend: 1.0,
             tile_textures: HashMap::new(),
             atlas,
             glyphs_prewarmed: false,
@@ -437,18 +465,52 @@ impl Renderer {
         self.tile_textures.insert(key.to_string(), GlTexture { id, width, height });
     }
 
-    pub unsafe fn upload_default_wallpaper(&mut self, width: u32, height: u32, rgba: &[u8]) {
-        if let Some(old) = self.default_wallpaper.take() {
-            glDeleteTextures(1, &old.id);
+    pub unsafe fn upload_static_wallpaper(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        crossfade: bool,
+        update_blur: bool,
+        need_heavy: bool,
+    ) {
+        let do_fade = crossfade && self.wallpaper_curr.is_some();
+        if do_fade {
+            if let Some(old) = self.wallpaper_prev.take() {
+                glDeleteTextures(1, &old.id);
+            }
+            self.wallpaper_prev = self.wallpaper_curr.take();
+            self.wallpaper_blend = 0.0;
+        } else {
+            if let Some(old) = self.wallpaper_prev.take() {
+                glDeleteTextures(1, &old.id);
+            }
+            if let Some(old) = self.wallpaper_curr.take() {
+                glDeleteTextures(1, &old.id);
+            }
+            self.wallpaper_blend = 1.0;
         }
         let id = create_rgba_texture(width, height, Some(rgba));
-        self.default_wallpaper = Some(GlTexture { id, width, height });
-        if !self.has_backdrop {
-            self.blur_from_texture(id, width, height, true, true);
+        self.wallpaper_curr = Some(GlTexture { id, width, height });
+        if update_blur || !self.has_backdrop {
+            let instant = !do_fade || !self.has_backdrop;
+            self.blur_from_texture(id, width, height, instant, need_heavy);
+        }
+    }
+
+    pub unsafe fn step_wallpaper_blend(&mut self, dt: f32) {
+        if self.wallpaper_blend < 1.0 {
+            self.wallpaper_blend = (self.wallpaper_blend + dt / 0.55).min(1.0);
+            if self.wallpaper_blend >= 1.0 {
+                if let Some(old) = self.wallpaper_prev.take() {
+                    glDeleteTextures(1, &old.id);
+                }
+            }
         }
     }
 
     pub unsafe fn upload_backdrop_frame(&mut self, width: u32, height: u32, rgba: &[u8], need_heavy: bool) {
+        glActiveTexture(GL_TEXTURE0);
         let reuse = self
             .raw_backdrop
             .as_ref()
@@ -478,10 +540,15 @@ impl Renderer {
     ) {
         if self.has_backdrop && !instant {
             if self.blur_blend < 0.99 {
-                if self.blur_mix_dirty {
-                    self.ensure_mixed_blur();
+                if let (Some(prev), Some(curr), Some(mixed)) =
+                    (self.blur_prev, self.blur_curr, self.blur_mixed)
+                {
+                    glDisable(GL_BLEND);
+                    glBindVertexArray(self.quad_vao);
+                    // Neutral saturation (1.0) so swapping blur_prev <- blur_mixed never double-saturates.
+                    self.run_blur_mix(prev, curr, mixed, self.blur_blend, 1.0);
+                    std::mem::swap(&mut self.blur_prev, &mut self.blur_mixed);
                 }
-                std::mem::swap(&mut self.blur_prev, &mut self.blur_mixed);
             } else {
                 std::mem::swap(&mut self.blur_prev, &mut self.blur_curr);
             }
@@ -531,8 +598,24 @@ impl Renderer {
         };
         glDisable(GL_BLEND);
         glBindVertexArray(self.quad_vao);
-        glBindFramebuffer(GL_FRAMEBUFFER, mixed.fbo);
-        glViewport(0, 0, mixed.width as GLsizei, mixed.height as GLsizei);
+        self.run_blur_mix(prev, curr, mixed, self.blur_blend, 1.12);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glViewport(0, 0, self.surface_w as GLsizei, self.surface_h as GLsizei);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+        self.blur_mix_dirty = false;
+    }
+
+    unsafe fn run_blur_mix(
+        &self,
+        prev: FboTarget,
+        curr: FboTarget,
+        dst: FboTarget,
+        blend: f32,
+        sat: f32,
+    ) {
+        glBindFramebuffer(GL_FRAMEBUFFER, dst.fbo);
+        glViewport(0, 0, dst.width as GLsizei, dst.height as GLsizei);
         glUseProgram(self.blur_mix_prog);
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, prev.tex);
@@ -541,14 +624,13 @@ impl Renderer {
         glBindTexture(GL_TEXTURE_2D, curr.tex);
         glUniform1i(self.blur_mix_loc.blur_curr, 1);
         glUniform1f(self.blur_mix_loc.flip_y, 0.0);
-        glUniform1f(self.blur_mix_loc.blend, self.blur_blend);
-        glUniform1f(self.blur_mix_loc.sat, 1.12);
+        glUniform1f(self.blur_mix_loc.blend, blend);
+        glUniform1f(self.blur_mix_loc.sat, sat);
         glDrawArrays(GL_TRIANGLES, 0, 6);
-        glBindFramebuffer(GL_FRAMEBUFFER, 0);
-        glViewport(0, 0, self.surface_w as GLsizei, self.surface_h as GLsizei);
-        glEnable(GL_BLEND);
-        glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-        self.blur_mix_dirty = false;
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, 0);
     }
 
     pub unsafe fn ensure_heavy_blur(&mut self) {
@@ -633,6 +715,45 @@ impl Renderer {
         glUniform1f(l.tint, tint);
         glUniform1f(l.alpha, alpha);
         glDrawArrays(GL_TRIANGLES, 0, 6);
+        if opaque {
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn draw_wallpaper(
+        &self,
+        prev: Option<&GlTexture>,
+        curr: &GlTexture,
+        blend: f32,
+        alpha: f32,
+        opaque: bool,
+        top_dim: f32,
+        dim_cutoff: f32,
+    ) {
+        if alpha <= 0.004 {
+            return;
+        }
+        let uv_rect = cover_uv_rect(curr.width as f32, curr.height as f32, self.canvas_w, self.canvas_h);
+        if opaque {
+            glDisable(GL_BLEND);
+        }
+        let l = &self.wallpaper_loc;
+        glUseProgram(self.wallpaper_prog);
+        glUniform4f(l.uv_rect, uv_rect[0], uv_rect[1], uv_rect[2], uv_rect[3]);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, prev.unwrap_or(curr).id);
+        glUniform1i(l.tex0, 0);
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, curr.id);
+        glUniform1i(l.tex1, 1);
+        glUniform1f(l.blend, if prev.is_some() { blend.clamp(0.0, 1.0) } else { 1.0 });
+        glUniform1f(l.alpha, alpha);
+        glUniform1f(l.top_dim, top_dim);
+        glUniform1f(l.dim_cutoff, dim_cutoff);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        glActiveTexture(GL_TEXTURE0);
         if opaque {
             glEnable(GL_BLEND);
             glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
@@ -763,11 +884,11 @@ impl Renderer {
     }
 
     pub unsafe fn prewarm_ui_glyphs(&mut self, fonts: &FontPack) {
-        const UI_CHARS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyzáéíóúñÁÉÍÓÚÑ0123456789 .,-·:+&'()/!…";
+        const UI_CHARS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyzáéíóúñÁÉÍÓÚÑ0123456789 .,-·:+&'()/!…%~‹›✓⌄•";
         self.atlas.prewarm(fonts, FontWeight::SemiBold, 38.0, self.scale, "0123456789: ");
         self.atlas.prewarm(fonts, FontWeight::SemiBold, 17.0, self.scale, UI_CHARS);
         self.atlas.prewarm(fonts, FontWeight::SemiBold, 14.5, self.scale, UI_CHARS);
-        self.atlas.prewarm(fonts, FontWeight::SemiBold, 13.5, self.scale, "0123456789: AMPM");
+        self.atlas.prewarm(fonts, FontWeight::SemiBold, 13.5, self.scale, UI_CHARS);
         self.atlas.prewarm(fonts, FontWeight::Medium, 13.5, self.scale, UI_CHARS);
         self.atlas.prewarm(fonts, FontWeight::Medium, 12.5, self.scale, UI_CHARS);
         self.atlas.prewarm(fonts, FontWeight::Medium, 11.5, self.scale, UI_CHARS);
@@ -800,25 +921,7 @@ impl Renderer {
         glBindTexture(GL_TEXTURE_2D, self.atlas.texture());
         glUniform1i(l.atlas, 0);
 
-        if shadow_alpha > 0.005 {
-            self.atlas.draw_text_run(
-                fonts,
-                weight,
-                size_dp,
-                self.scale,
-                render_scale,
-                text,
-                x_dp,
-                baseline_y_dp + shadow_offset_y,
-                letter_spacing_dp,
-                [0.0, 0.0, 0.0, shadow_alpha * color[3]],
-                l.rect,
-                l.uv_rect,
-                l.color,
-            );
-        }
-
-        self.atlas.draw_text_run(
+        self.atlas.draw_text_batched(
             fonts,
             weight,
             size_dp,
@@ -829,9 +932,11 @@ impl Renderer {
             baseline_y_dp,
             letter_spacing_dp,
             color,
-            l.rect,
-            l.uv_rect,
+            shadow_alpha,
+            shadow_offset_y,
+            l.offset,
             l.color,
         );
+        glBindVertexArray(self.quad_vao);
     }
 }

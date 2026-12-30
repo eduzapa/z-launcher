@@ -44,6 +44,7 @@ pub const GL_LINEAR: GLint = 0x2601;
 pub const GL_CLAMP_TO_EDGE: GLint = 0x812F;
 
 pub const GL_ARRAY_BUFFER: GLenum = 0x8892;
+pub const GL_STREAM_DRAW: GLenum = 0x88E0;
 pub const GL_STATIC_DRAW: GLenum = 0x88E4;
 
 pub const GL_FRAGMENT_SHADER: GLenum = 0x8B30;

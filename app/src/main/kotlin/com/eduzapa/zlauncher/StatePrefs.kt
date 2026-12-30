@@ -60,14 +60,42 @@ class StatePrefs(context: Context) {
         prefs.edit().putInt(KEY_AERIAL_INTERVAL, clean).apply()
     }
 
-    private companion object {
-        const val KEY_DOCK = "dock"
-        const val KEY_GRID_ORDER = "grid_order"
-        const val KEY_HIDDEN = "hidden"
-        const val KEY_LAST_LAUNCHED = "last_launched"
-        const val KEY_GLOW_MODE = "glow_mode"
-        const val KEY_SOUNDS_ENABLED = "sounds_enabled"
-        const val KEY_AERIAL_INTERVAL = "aerial_interval_min"
-        val VALID_INTERVALS = setOf(0, 5, 15, 30)
+    fun loadWallpaperSource(): Int {
+        val raw = prefs.getInt(KEY_WALLPAPER_SOURCE, WALLPAPER_AERIAL)
+        return if (raw == WALLPAPER_STATIC) WALLPAPER_STATIC else WALLPAPER_AERIAL
+    }
+
+    fun saveWallpaperSource(source: Int) {
+        val clean = if (source == WALLPAPER_STATIC) WALLPAPER_STATIC else WALLPAPER_AERIAL
+        prefs.edit().putInt(KEY_WALLPAPER_SOURCE, clean).apply()
+    }
+
+    fun loadStaticWallpaperId(): String = prefs.getString(KEY_STATIC_WALLPAPER_ID, "").orEmpty()
+
+    fun saveStaticWallpaperId(id: String) {
+        prefs.edit().putString(KEY_STATIC_WALLPAPER_ID, id).apply()
+    }
+
+    fun isOnboardingCompleted(): Boolean = prefs.getBoolean(KEY_ONBOARDING_COMPLETED, false)
+
+    fun setOnboardingCompleted(completed: Boolean) {
+        prefs.edit().putBoolean(KEY_ONBOARDING_COMPLETED, completed).apply()
+    }
+
+    companion object {
+        const val WALLPAPER_AERIAL = 0
+        const val WALLPAPER_STATIC = 1
+
+        private const val KEY_DOCK = "dock"
+        private const val KEY_GRID_ORDER = "grid_order"
+        private const val KEY_HIDDEN = "hidden"
+        private const val KEY_LAST_LAUNCHED = "last_launched"
+        private const val KEY_GLOW_MODE = "glow_mode"
+        private const val KEY_SOUNDS_ENABLED = "sounds_enabled"
+        private const val KEY_AERIAL_INTERVAL = "aerial_interval_min"
+        private const val KEY_WALLPAPER_SOURCE = "wallpaper_source"
+        private const val KEY_STATIC_WALLPAPER_ID = "static_wallpaper_id"
+        private const val KEY_ONBOARDING_COMPLETED = "onboarding_completed"
+        private val VALID_INTERVALS = setOf(0, 5, 15, 30)
     }
 }

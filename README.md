@@ -29,7 +29,7 @@ Ultra-light Apple TV (**tvOS 27 Liquid Glass**) launcher for **Android TV / Goog
 
 ## Installation
 
-1. Download `z-launcher-v0.1.0-alpha-universal.apk` from the [Releases](https://github.com/eduzapa/z-launcher/releases) page and install it on your TV / box (e.g., via ADB `adb install -r z-launcher-v0.1.0-alpha-universal.apk` or a file manager/Downloader).
+1. Download `z-launcher-v0.2.0-alpha-universal.apk` from the [Releases](https://github.com/eduzapa/z-launcher/releases) page and install it on your TV / box (e.g., via ADB `adb install -r z-launcher-v0.2.0-alpha-universal.apk` or a file manager/Downloader).
 2. *(Optional, for live video wallpapers)* Install [Aerial Views](https://github.com/theothernt/AerialViews).
 3. *(To make the remote's Home button open Z-Launcher on Google TV / Android TV without ADB)* Open **Z-Launcher** → press **Up** to open **Control Center** → **Launcher por defecto** → enable **Z-Launcher (Botón Home)** in Accessibility.
 

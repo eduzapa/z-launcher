@@ -22,6 +22,21 @@ object NativeBridge {
     const val KEY_UNINSTALL_APP = 12
     const val KEY_TOGGLE_ROTATION = 13
     const val KEY_DEFAULT_LAUNCHER = 14
+    const val KEY_INSTALL_UPDATE = 15
+    const val KEY_SELECT_WALLPAPER_AERIAL = 16
+    const val KEY_SELECT_WALLPAPER_STATIC = 17
+    const val KEY_INSTALL_AERIAL_VIEWS = 18
+    const val KEY_TICK_SMALL = 19
+    const val KEY_PUSH = 20
+    const val KEY_BUMP = 21
+    const val KEY_ONBOARDING_COMPLETE = 22
+
+    const val UPDATE_NONE = 0
+    const val UPDATE_AVAILABLE = 1
+    const val UPDATE_DOWNLOADING = 2
+    const val UPDATE_INSTALLING = 3
+    const val UPDATE_NEED_PERMISSION = 4
+    const val UPDATE_ERROR = 5
 
     external fun nativeCreate(): Long
     external fun nativeDestroy(handle: Long)
@@ -36,12 +51,33 @@ object NativeBridge {
         soundsEnabled: Boolean,
         aerialIntervalMin: Int,
     )
+    external fun nativeSetAerialInstalled(
+        handle: Long,
+        installed: Boolean,
+    )
+    external fun nativeSetOnboardingActive(
+        handle: Long,
+        active: Boolean,
+    )
     external fun nativeSetDeviceStatus(
         handle: Long,
         isDefaultLauncher: Boolean,
+        usesAccessibilityOverride: Boolean,
         displayHz: Int,
     )
+    external fun nativeSetAppVersion(
+        handle: Long,
+        versionName: String,
+    )
+    external fun nativeSetUpdateStatus(
+        handle: Long,
+        state: Int,
+        versionName: String,
+        subtitle: String,
+        progress: Float,
+    )
     external fun nativeGetAerialIntervalMin(handle: Long): Int
+    external fun nativeGetFocusPan(handle: Long): Float
     external fun nativeIsVideoActive(handle: Long): Boolean
     external fun nativeExportState(handle: Long): Array<String>
     external fun nativeSurfaceCreated(handle: Long)
@@ -65,11 +101,18 @@ object NativeBridge {
         fill: Boolean,
         accentArgb: Int,
     )
-    external fun nativeSubmitDefaultWallpaper(
+    external fun nativeSetWallpaperMode(
+        handle: Long,
+        sourceMode: Int,
+        statusText: String,
+        staticPackCount: Int,
+    )
+    external fun nativeSubmitStaticWallpaper(
         handle: Long,
         rgba: ByteArray,
         width: Int,
         height: Int,
+        crossfade: Boolean,
     )
     external fun nativeSubmitBackdropFrame(
         handle: Long,

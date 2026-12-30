@@ -56,6 +56,9 @@ impl FontPack {
 
 pub struct TextAtlas {
     tex: GLuint,
+    vao: GLuint,
+    vbo: GLuint,
+    verts: Vec<f32>,
     atlas_w: u32,
     atlas_h: u32,
     cursor_x: u32,
@@ -67,8 +70,22 @@ pub struct TextAtlas {
 impl TextAtlas {
     pub unsafe fn new(atlas_w: u32, atlas_h: u32) -> Self {
         let tex = create_r8_texture(atlas_w, atlas_h);
+        let mut vao = 0;
+        let mut vbo = 0;
+        glGenVertexArrays(1, &mut vao);
+        glGenBuffers(1, &mut vbo);
+        glBindVertexArray(vao);
+        glBindBuffer(GL_ARRAY_BUFFER, vbo);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, std::ptr::null());
+        glEnableVertexAttribArray(1);
+        glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, 8 as *const c_void);
+        glBindVertexArray(0);
         Self {
             tex,
+            vao,
+            vbo,
+            verts: Vec::with_capacity(128 * 24),
             atlas_w,
             atlas_h,
             cursor_x: 1,
@@ -187,11 +204,17 @@ impl TextAtlas {
         letter_spacing_dp: f32,
     ) -> f32 {
         let size_px = size_dp * scale;
+        let size_px_10 = (size_px * 10.0).round().max(10.0) as u32;
         let font = fonts.get(weight);
         let mut width_px = 0.0f32;
         let count = text.chars().count();
         for (idx, ch) in text.chars().enumerate() {
-            width_px += font.metrics(ch, size_px).advance_width;
+            let key = GlyphKey { weight, size_px_10, ch };
+            width_px += if let Some(entry) = self.glyphs.get(&key) {
+                entry.advance
+            } else {
+                font.metrics(ch, size_px).advance_width
+            };
             if idx + 1 < count {
                 width_px += letter_spacing_dp * scale;
             }
@@ -227,7 +250,70 @@ impl TextAtlas {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub unsafe fn draw_text_run(
+    pub fn wrap_lines(
+        &self,
+        fonts: &FontPack,
+        weight: FontWeight,
+        size_dp: f32,
+        scale: f32,
+        text: &str,
+        max_width_dp: f32,
+        max_lines: usize,
+    ) -> Vec<String> {
+        if max_lines == 0 || text.trim().is_empty() {
+            return Vec::new();
+        }
+        let words: Vec<&str> = text.split_whitespace().collect();
+        if words.is_empty() {
+            return Vec::new();
+        }
+        let mut lines = Vec::with_capacity(max_lines);
+        let mut current = String::new();
+        for (idx, word) in words.iter().enumerate() {
+            let candidate = if current.is_empty() {
+                (*word).to_string()
+            } else {
+                format!("{current} {word}")
+            };
+            if self.measure_width_dp(fonts, weight, size_dp, scale, &candidate, 0.0) <= max_width_dp {
+                current = candidate;
+            } else if lines.len() + 1 == max_lines {
+                let mut rest = String::new();
+                if !current.is_empty() {
+                    rest.push_str(&current);
+                    rest.push(' ');
+                }
+                rest.push_str(&words[idx..].join(" "));
+                lines.push(self.ellipsize(fonts, weight, size_dp, scale, &rest, max_width_dp));
+                return lines;
+            } else {
+                if !current.is_empty() {
+                    lines.push(current);
+                }
+                if lines.len() + 1 == max_lines && idx + 1 < words.len() {
+                    let rest = words[idx..].join(" ");
+                    lines.push(self.ellipsize(fonts, weight, size_dp, scale, &rest, max_width_dp));
+                    return lines;
+                }
+                current = if self.measure_width_dp(fonts, weight, size_dp, scale, word, 0.0) > max_width_dp {
+                    if lines.len() + 1 == max_lines {
+                        lines.push(self.ellipsize(fonts, weight, size_dp, scale, word, max_width_dp));
+                        return lines;
+                    }
+                    self.ellipsize(fonts, weight, size_dp, scale, word, max_width_dp)
+                } else {
+                    (*word).to_string()
+                };
+            }
+        }
+        if !current.is_empty() {
+            lines.push(self.ellipsize(fonts, weight, size_dp, scale, &current, max_width_dp));
+        }
+        lines
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn draw_text_batched(
         &mut self,
         fonts: &FontPack,
         weight: FontWeight,
@@ -239,28 +325,72 @@ impl TextAtlas {
         baseline_y_dp: f32,
         letter_spacing_dp: f32,
         color: [f32; 4],
-        loc_rect: GLint,
-        loc_uv: GLint,
+        shadow_alpha: f32,
+        shadow_offset_y: f32,
+        loc_offset: GLint,
         loc_color: GLint,
     ) {
         let size_px = size_dp * scale;
+        // Pass 1: ensure every glyph in the run is present in the current atlas before emitting UVs.
+        for ch in text.chars() {
+            let _ = self.glyph(fonts, weight, size_px, ch);
+        }
+
+        // Pass 2: pack all visible glyph quads into a single interleaved vertex buffer.
+        let size_px_10 = (size_px * 10.0).round().max(10.0) as u32;
         let inv_scale = 1.0 / scale.max(0.01);
         let rs = render_scale.max(0.01);
         let mut pen_offset_px = 0.0f32;
-        glUniform4f(loc_color, color[0], color[1], color[2], color[3]);
+        self.verts.clear();
         for ch in text.chars() {
-            let g = self.glyph(fonts, weight, size_px, ch);
+            let key = GlyphKey { weight, size_px_10, ch };
+            let Some(&g) = self.glyphs.get(&key) else {
+                continue;
+            };
             if g.width > 0 && g.height > 0 {
-                let gx = x_dp + (pen_offset_px + g.xmin as f32) * inv_scale * rs;
-                let gy = baseline_y_dp - (g.ymin as f32 + g.height as f32) * inv_scale * rs;
-                let gw = g.width as f32 * inv_scale * rs;
-                let gh = g.height as f32 * inv_scale * rs;
-                glUniform4f(loc_rect, gx, gy, gw, gh);
-                glUniform4f(loc_uv, g.u0, g.v0, g.uw, g.vh);
-                glDrawArrays(GL_TRIANGLES, 0, 6);
+                let x0 = x_dp + (pen_offset_px + g.xmin as f32) * inv_scale * rs;
+                let y0 = baseline_y_dp - (g.ymin as f32 + g.height as f32) * inv_scale * rs;
+                let x1 = x0 + g.width as f32 * inv_scale * rs;
+                let y1 = y0 + g.height as f32 * inv_scale * rs;
+                let u0 = g.u0;
+                let v0 = g.v0;
+                let u1 = g.u0 + g.uw;
+                let v1 = g.v0 + g.vh;
+                self.verts.extend_from_slice(&[
+                    x0, y0, u0, v0,
+                    x1, y0, u1, v0,
+                    x0, y1, u0, v1,
+                    x0, y1, u0, v1,
+                    x1, y0, u1, v0,
+                    x1, y1, u1, v1,
+                ]);
             }
             pen_offset_px += g.advance + letter_spacing_dp * scale;
         }
+
+        if self.verts.is_empty() {
+            return;
+        }
+
+        let vert_count = (self.verts.len() / 4) as GLsizei;
+        glBindVertexArray(self.vao);
+        glBindBuffer(GL_ARRAY_BUFFER, self.vbo);
+        glBufferData(
+            GL_ARRAY_BUFFER,
+            (self.verts.len() * std::mem::size_of::<f32>()) as GLsizeiptr,
+            self.verts.as_ptr() as *const c_void,
+            GL_STREAM_DRAW,
+        );
+
+        if shadow_alpha > 0.005 {
+            glUniform2f(loc_offset, 0.0, shadow_offset_y);
+            glUniform4f(loc_color, 0.0, 0.0, 0.0, shadow_alpha * color[3]);
+            glDrawArrays(GL_TRIANGLES, 0, vert_count);
+        }
+
+        glUniform2f(loc_offset, 0.0, 0.0);
+        glUniform4f(loc_color, color[0], color[1], color[2], color[3]);
+        glDrawArrays(GL_TRIANGLES, 0, vert_count);
     }
 
     pub unsafe fn prewarm(

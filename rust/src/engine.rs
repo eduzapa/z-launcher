@@ -4,12 +4,16 @@ use std::time::Instant;
 
 use log::info;
 
-use crate::math::{argb_to_rgb, compute_dock_tint_and_clock_shade, Spring};
+use crate::math::{
+    argb_to_rgb, compute_dock_tint_and_clock_shade, compute_frame_luma_summary,
+    BackdropFilterDecision, BackdropStabilityFilter, Spring,
+};
+use crate::onboarding::{draw_onboarding, OnboardingSelectResult, OnboardingState};
 use crate::renderer::{GlassParams, Renderer, SdfCardParams};
 use crate::text::{FontPack, FontWeight, TextAtlas};
 
-const CANVAS_W: f32 = 960.0;
-const CANVAS_H: f32 = 540.0;
+pub(crate) const CANVAS_W: f32 = 960.0;
+pub(crate) const CANVAS_H: f32 = 540.0;
 
 // Authentic Apple TV (tvOS 27) 6-column symmetry shared by unified Dock+Grid and Hidden.
 const COLS: usize = 6;
@@ -39,7 +43,10 @@ const CC_Y: f32 = 24.0;
 const CC_W: f32 = 280.0;
 const CC_H: f32 = 492.0;
 const CC_RADIUS: f32 = 28.0;
-const CC_ITEMS: usize = 7;
+const CC_MAX_ITEMS: usize = 8;
+const CC_SUB_MAX_ITEMS: usize = 3;
+const PICKER_MAX_ITEMS: usize = 4;
+const POP_W: f32 = 264.0;
 
 const MENU_W: f32 = 310.0;
 const MENU_ITEM_H: f32 = 46.0;
@@ -55,11 +62,11 @@ const MAX_UPLOADS_PER_FRAME: usize = 4;
 // Android KeyEvent constants.
 const ACTION_DOWN: i32 = 0;
 const ACTION_UP: i32 = 1;
-const KEYCODE_BACK: i32 = 4;
-const KEYCODE_DPAD_UP: i32 = 19;
-const KEYCODE_DPAD_DOWN: i32 = 20;
-const KEYCODE_DPAD_LEFT: i32 = 21;
-const KEYCODE_DPAD_RIGHT: i32 = 22;
+pub(crate) const KEYCODE_BACK: i32 = 4;
+pub(crate) const KEYCODE_DPAD_UP: i32 = 19;
+pub(crate) const KEYCODE_DPAD_DOWN: i32 = 20;
+pub(crate) const KEYCODE_DPAD_LEFT: i32 = 21;
+pub(crate) const KEYCODE_DPAD_RIGHT: i32 = 22;
 const KEYCODE_DPAD_CENTER: i32 = 23;
 const KEYCODE_ENTER: i32 = 66;
 const KEYCODE_MENU: i32 = 82;
@@ -82,6 +89,55 @@ pub const KEY_APP_INFO: i32 = 11;
 pub const KEY_UNINSTALL_APP: i32 = 12;
 pub const KEY_TOGGLE_ROTATION: i32 = 13;
 pub const KEY_DEFAULT_LAUNCHER: i32 = 14;
+pub const KEY_INSTALL_UPDATE: i32 = 15;
+pub const KEY_SELECT_WALLPAPER_AERIAL: i32 = 16;
+pub const KEY_SELECT_WALLPAPER_STATIC: i32 = 17;
+pub const KEY_INSTALL_AERIAL_VIEWS: i32 = 18;
+pub const KEY_TICK_SMALL: i32 = 19;
+pub const KEY_PUSH: i32 = 20;
+pub const KEY_BUMP: i32 = 21;
+pub const KEY_ONBOARDING_COMPLETE: i32 = 22;
+
+pub(crate) const WALLPAPER_AERIAL: i32 = 0;
+pub(crate) const WALLPAPER_STATIC: i32 = 1;
+
+pub const UPDATE_NONE: i32 = 0;
+pub const UPDATE_AVAILABLE: i32 = 1;
+pub const UPDATE_DOWNLOADING: i32 = 2;
+pub const UPDATE_INSTALLING: i32 = 3;
+pub const UPDATE_NEED_PERMISSION: i32 = 4;
+pub const UPDATE_ERROR: i32 = 5;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ControlCenterItem {
+    Update,
+    WallpaperMenu,
+    FocusStyle,
+    Sounds,
+    HiddenApps,
+    DefaultLauncher,
+    TvSettings,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ControlCenterPage {
+    Main,
+    Wallpaper,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WallpaperSubItem {
+    Source,
+    InstallAerialViews,
+    NextWallpaper,
+    Rotation,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PickerKind {
+    WallpaperSource,
+    Rotation,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
@@ -89,9 +145,11 @@ enum Mode {
     Grid,
     Hidden,
     ControlCenter,
+    ControlCenterPicker,
     ContextMenu,
     MoveDock,
     MoveGrid,
+    Onboarding,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -154,10 +212,11 @@ struct PendingImage {
     height: u32,
 }
 
-struct RawImage {
+struct PendingWallpaper {
     rgba: Vec<u8>,
     width: u32,
     height: u32,
+    crossfade: bool,
 }
 
 struct SharedState {
@@ -171,8 +230,20 @@ struct SharedState {
     grid_idx: usize,
     hidden_idx: usize,
     cc_idx: usize,
-    cc_lit: [Spring; CC_ITEMS],
-    cc_dip: [Spring; CC_ITEMS],
+    cc_lit: [Spring; CC_MAX_ITEMS],
+    cc_dip: [Spring; CC_MAX_ITEMS],
+    cc_page: ControlCenterPage,
+    cc_sub_idx: usize,
+    cc_sub_lit: [Spring; CC_SUB_MAX_ITEMS],
+    cc_sub_dip: [Spring; CC_SUB_MAX_ITEMS],
+    cc_subpage_anim: Spring,
+
+    picker_kind: PickerKind,
+    picker_idx: usize,
+    picker_anchor_y: f32,
+    picker_open: Spring,
+    picker_lit: [Spring; PICKER_MAX_ITEMS],
+    picker_dip: [Spring; PICKER_MAX_ITEMS],
 
     // Context menu
     menu_origin: Mode,
@@ -208,15 +279,28 @@ struct SharedState {
     glow_mode: i32,
     sounds_enabled: bool,
     aerial_interval_min: i32,
+    aerial_installed: bool,
+    wallpaper_source: i32,
+    wallpaper_status: String,
+    static_pack_count: i32,
     is_default_launcher: bool,
+    uses_accessibility_override: bool,
     display_hz: i32,
+    onboarding: OnboardingState,
+    app_version: String,
+    update_state: i32,
+    update_version: String,
+    update_subtitle: String,
+    update_progress: f32,
 
     pending_tiles: VecDeque<PendingImage>,
-    pending_wallpaper: Option<RawImage>,
+    pending_wallpaper: Option<PendingWallpaper>,
     backdrop_staging: Vec<u8>,
     backdrop_w: u32,
     backdrop_h: u32,
     backdrop_dirty: bool,
+    backdrop_filter: BackdropStabilityFilter,
+    backdrop_glitch_drops: u32,
     trim_requested: bool,
 }
 
@@ -235,6 +319,17 @@ impl SharedState {
             cc_idx: 0,
             cc_lit: std::array::from_fn(|i| Spring::new(if i == 0 { 1.0 } else { 0.0 }, 360.0, 30.0)),
             cc_dip: std::array::from_fn(|_| Spring::new(1.0, 420.0, 30.0)),
+            cc_page: ControlCenterPage::Main,
+            cc_sub_idx: 0,
+            cc_sub_lit: std::array::from_fn(|i| Spring::new(if i == 0 { 1.0 } else { 0.0 }, 360.0, 30.0)),
+            cc_sub_dip: std::array::from_fn(|_| Spring::new(1.0, 420.0, 30.0)),
+            cc_subpage_anim: Spring::new(0.0, 340.0, 32.0),
+            picker_kind: PickerKind::WallpaperSource,
+            picker_idx: 0,
+            picker_anchor_y: 120.0,
+            picker_open: Spring::new(0.0, 340.0, 28.5),
+            picker_lit: std::array::from_fn(|i| Spring::new(if i == 0 { 1.0 } else { 0.0 }, 360.0, 30.0)),
+            picker_dip: std::array::from_fn(|_| Spring::new(1.0, 420.0, 30.0)),
 
             menu_origin: Mode::Dock,
             menu_pkg: String::new(),
@@ -267,21 +362,105 @@ impl SharedState {
             glow_mode: 0,
             sounds_enabled: true,
             aerial_interval_min: 5,
+            aerial_installed: true,
+            wallpaper_source: WALLPAPER_AERIAL,
+            wallpaper_status: "Aerial Views".to_string(),
+            static_pack_count: 1,
             is_default_launcher: false,
+            uses_accessibility_override: false,
             display_hz: 60,
+            onboarding: OnboardingState::new(),
+            app_version: String::new(),
+            update_state: UPDATE_NONE,
+            update_version: String::new(),
+            update_subtitle: String::new(),
+            update_progress: 0.0,
             pending_tiles: VecDeque::new(),
             pending_wallpaper: None,
             backdrop_staging: Vec::new(),
             backdrop_w: 0,
             backdrop_h: 0,
             backdrop_dirty: false,
+            backdrop_filter: BackdropStabilityFilter::new(),
+            backdrop_glitch_drops: 0,
             trim_requested: false,
+        }
+    }
+
+    fn cc_items(&self) -> Vec<ControlCenterItem> {
+        let mut items = Vec::with_capacity(CC_MAX_ITEMS);
+        if self.update_state != UPDATE_NONE {
+            items.push(ControlCenterItem::Update);
+        }
+        items.extend_from_slice(&[
+            ControlCenterItem::WallpaperMenu,
+            ControlCenterItem::FocusStyle,
+            ControlCenterItem::Sounds,
+            ControlCenterItem::HiddenApps,
+            ControlCenterItem::DefaultLauncher,
+            ControlCenterItem::TvSettings,
+        ]);
+        items
+    }
+
+    fn cc_sub_items(&self) -> Vec<WallpaperSubItem> {
+        if self.wallpaper_source == WALLPAPER_AERIAL && !self.aerial_installed {
+            vec![WallpaperSubItem::Source, WallpaperSubItem::InstallAerialViews]
+        } else {
+            vec![
+                WallpaperSubItem::Source,
+                WallpaperSubItem::NextWallpaper,
+                WallpaperSubItem::Rotation,
+            ]
+        }
+    }
+
+    fn picker_count(&self) -> usize {
+        match self.picker_kind {
+            PickerKind::WallpaperSource => 2,
+            PickerKind::Rotation => 4,
+        }
+    }
+
+    fn focus_pan(&self) -> f32 {
+        match self.mode {
+            Mode::Dock | Mode::MoveDock => {
+                let n = self.dock.len();
+                if n <= 1 {
+                    return 0.0;
+                }
+                let content_w = n as f32 * TILE_W + (n - 1) as f32 * TILE_GAP_X;
+                let dock_w = (content_w + DOCK_PAD_X * 2.0).min(DOCK_MAX_W);
+                let dock_x = (CANVAS_W - dock_w) * 0.5;
+                let tile_cx = dock_x
+                    + DOCK_PAD_X
+                    - self.dock_scroll.target
+                    + self.dock_idx as f32 * (TILE_W + TILE_GAP_X)
+                    + TILE_W * 0.5;
+                ((tile_cx / CANVAS_W) * 2.0 - 1.0).clamp(-1.0, 1.0)
+            }
+            Mode::Grid | Mode::MoveGrid => {
+                let col = self.grid_idx % COLS;
+                let tile_cx = START_X + col as f32 * (TILE_W + TILE_GAP_X) + TILE_W * 0.5;
+                ((tile_cx / CANVAS_W) * 2.0 - 1.0).clamp(-1.0, 1.0)
+            }
+            Mode::Hidden => {
+                let col = self.hidden_idx % COLS;
+                let tile_cx = START_X + col as f32 * (TILE_W + TILE_GAP_X) + TILE_W * 0.5;
+                ((tile_cx / CANVAS_W) * 2.0 - 1.0).clamp(-1.0, 1.0)
+            }
+            Mode::ControlCenter => (((CC_X + CC_W * 0.5) / CANVAS_W) * 2.0 - 1.0).clamp(-1.0, 1.0),
+            Mode::ControlCenterPicker => {
+                (((CC_X - 14.0 - POP_W * 0.5) / CANVAS_W) * 2.0 - 1.0).clamp(-1.0, 1.0)
+            }
+            Mode::ContextMenu => 0.0,
+            Mode::Onboarding => self.onboarding.focus_pan(),
         }
     }
 
     fn underlying_surface(&self) -> Mode {
         match self.mode {
-            Mode::ControlCenter => self.cc_return_mode,
+            Mode::ControlCenter | Mode::ControlCenterPicker => self.cc_return_mode,
             Mode::ContextMenu => self.menu_origin,
             Mode::MoveDock => Mode::Dock,
             Mode::MoveGrid => Mode::Grid,
@@ -292,7 +471,18 @@ impl SharedState {
     fn update_focus_targets(&mut self) {
         let base = self.underlying_surface();
         self.hidden_open.target = if base == Mode::Hidden { 1.0 } else { 0.0 };
-        self.cc_open.target = if self.mode == Mode::ControlCenter { 1.0 } else { 0.0 };
+        let in_cc = matches!(self.mode, Mode::ControlCenter | Mode::ControlCenterPicker);
+        self.cc_open.target = if in_cc { 1.0 } else { 0.0 };
+        self.cc_subpage_anim.target = if self.cc_page == ControlCenterPage::Wallpaper { 1.0 } else { 0.0 };
+        if self.mode == Mode::ControlCenterPicker {
+            self.picker_open.stiffness = 340.0;
+            self.picker_open.damping = 28.5;
+            self.picker_open.target = 1.0;
+        } else {
+            self.picker_open.stiffness = 420.0;
+            self.picker_open.damping = 40.0;
+            self.picker_open.target = 0.0;
+        }
         if self.mode == Mode::ContextMenu {
             self.menu_open.stiffness = 280.0;
             self.menu_open.damping = 26.5;
@@ -316,12 +506,37 @@ impl SharedState {
         for (i, t) in self.hidden.iter_mut().enumerate() {
             t.lit.target = if hidden_focused && i == self.hidden_idx { 1.0 } else { 0.0 };
         }
-        for i in 0..CC_ITEMS {
-            self.cc_lit[i].target = if self.mode == Mode::ControlCenter && i == self.cc_idx { 1.0 } else { 0.0 };
+        let cc_count = self.cc_items().len();
+        self.cc_idx = self.cc_idx.min(cc_count.saturating_sub(1));
+        for i in 0..CC_MAX_ITEMS {
+            self.cc_lit[i].target = if self.mode == Mode::ControlCenter && self.cc_page == ControlCenterPage::Main && i == self.cc_idx {
+                1.0
+            } else {
+                0.0
+            };
+        }
+        let sub_count = self.cc_sub_items().len();
+        self.cc_sub_idx = self.cc_sub_idx.min(sub_count.saturating_sub(1));
+        for i in 0..CC_SUB_MAX_ITEMS {
+            self.cc_sub_lit[i].target = if in_cc && self.cc_page == ControlCenterPage::Wallpaper && i == self.cc_sub_idx {
+                1.0
+            } else {
+                0.0
+            };
+        }
+        let p_count = self.picker_count();
+        self.picker_idx = self.picker_idx.min(p_count.saturating_sub(1));
+        for i in 0..PICKER_MAX_ITEMS {
+            self.picker_lit[i].target = if self.mode == Mode::ControlCenterPicker && i == self.picker_idx {
+                1.0
+            } else {
+                0.0
+            };
         }
         for i in 0..MENU_MAX_ITEMS {
             self.menu_lit[i].target = if self.mode == Mode::ContextMenu && i == self.menu_idx { 1.0 } else { 0.0 };
         }
+        self.onboarding.update_targets(self.mode == Mode::Onboarding);
         self.update_scroll_targets();
     }
 
@@ -636,10 +851,107 @@ impl Engine {
         }
     }
 
-    pub fn set_device_status(&self, is_default_launcher: bool, display_hz: i32) {
+    pub fn set_aerial_installed(&self, installed: bool) {
+        if let Ok(mut s) = self.state.lock() {
+            let prev_installed = s.aerial_installed;
+            let prev_sub_item = s.cc_sub_items().get(s.cc_sub_idx).copied();
+            s.aerial_installed = installed;
+            if !installed && s.wallpaper_source == WALLPAPER_AERIAL {
+                s.video_rendering = false;
+                s.ever_rendered_video = false;
+                s.aerial_veil.target = 0.0;
+                s.wallpaper_alpha.target = 1.0;
+            }
+            if prev_installed != installed {
+                if !installed
+                    && s.wallpaper_source == WALLPAPER_AERIAL
+                    && s.mode == Mode::ControlCenterPicker
+                    && s.picker_kind == PickerKind::Rotation
+                {
+                    s.mode = Mode::ControlCenter;
+                }
+                let new_sub_items = s.cc_sub_items();
+                if s.cc_page == ControlCenterPage::Wallpaper {
+                    s.cc_sub_idx = prev_sub_item
+                        .and_then(|prev| new_sub_items.iter().position(|&it| it == prev))
+                        .unwrap_or(0);
+                } else {
+                    s.cc_sub_idx = s.cc_sub_idx.min(new_sub_items.len().saturating_sub(1));
+                }
+                let in_onb = s.mode == Mode::Onboarding;
+                let wp_src = s.wallpaper_source;
+                s.onboarding.sync_wallpaper_flags(in_onb, wp_src, installed);
+                s.update_focus_targets();
+            }
+        }
+    }
+
+    pub fn set_onboarding_active(&self, active: bool) {
+        if let Ok(mut s) = self.state.lock() {
+            if active {
+                s.mode = Mode::Onboarding;
+                let is_def = s.is_default_launcher;
+                s.onboarding.activate(is_def);
+                s.update_focus_targets();
+            } else if s.mode == Mode::Onboarding {
+                s.mode = if s.dock.is_empty() && !s.grid.is_empty() {
+                    Mode::Grid
+                } else {
+                    Mode::Dock
+                };
+                s.onboarding.open.snap(0.0);
+                s.update_focus_targets();
+            }
+        }
+    }
+
+    pub fn set_device_status(
+        &self,
+        is_default_launcher: bool,
+        uses_accessibility_override: bool,
+        display_hz: i32,
+    ) {
         if let Ok(mut s) = self.state.lock() {
             s.is_default_launcher = is_default_launcher;
+            s.uses_accessibility_override = uses_accessibility_override;
             s.display_hz = display_hz.max(30);
+            if s.mode == Mode::Onboarding {
+                s.onboarding.sync_device_status(true, is_default_launcher);
+                s.update_focus_targets();
+            }
+        }
+    }
+
+    pub fn set_app_version(&self, version_name: String) {
+        if let Ok(mut s) = self.state.lock() {
+            s.app_version = version_name;
+        }
+    }
+
+    pub fn set_update_status(&self, state: i32, version_name: String, subtitle: String, progress: f32) {
+        if let Ok(mut s) = self.state.lock() {
+            let prev_had_update = s.update_state != UPDATE_NONE;
+            let new_has_update = state != UPDATE_NONE;
+            let prev_focused_item = s.cc_items().get(s.cc_idx).copied();
+
+            s.update_state = state;
+            s.update_version = version_name;
+            s.update_subtitle = subtitle;
+            s.update_progress = progress.clamp(0.0, 1.0);
+
+            let new_items = s.cc_items();
+            if s.mode == Mode::ControlCenter {
+                if let Some(prev_item) = prev_focused_item {
+                    s.cc_idx = new_items.iter().position(|&it| it == prev_item).unwrap_or(0);
+                } else {
+                    s.cc_idx = 0;
+                }
+            } else if !prev_had_update && new_has_update {
+                s.cc_idx = 0;
+            } else {
+                s.cc_idx = s.cc_idx.min(new_items.len().saturating_sub(1));
+            }
+            s.update_focus_targets();
         }
     }
 
@@ -647,10 +959,17 @@ impl Engine {
         self.state.lock().map(|s| s.aerial_interval_min).unwrap_or(5)
     }
 
+    pub fn get_focus_pan(&self) -> f32 {
+        self.state.lock().map(|s| s.focus_pan()).unwrap_or(0.0)
+    }
+
     pub fn is_video_active(&self) -> bool {
         self.state
             .lock()
             .map(|s| {
+                if s.wallpaper_source == WALLPAPER_STATIC {
+                    return false;
+                }
                 let base = s.underlying_surface();
                 base != Mode::Grid && base != Mode::Hidden
             })
@@ -674,6 +993,9 @@ impl Engine {
                 Ok(r) => *old = Some(r),
                 Err(e) => log::error!("Renderer init failed: {e}"),
             }
+        }
+        if let Ok(mut s) = self.state.lock() {
+            s.backdrop_filter.reset();
         }
         if let Ok(mut last) = self.last_frame_ns.lock() {
             *last = 0;
@@ -800,19 +1122,90 @@ impl Engine {
         }
     }
 
-    pub fn submit_default_wallpaper(&self, rgba: Vec<u8>, width: u32, height: u32) {
+    pub fn set_wallpaper_mode(&self, source_mode: i32, status_text: String, static_pack_count: i32) {
+        if let Ok(mut s) = self.state.lock() {
+            let new_mode = if source_mode == WALLPAPER_STATIC {
+                WALLPAPER_STATIC
+            } else {
+                WALLPAPER_AERIAL
+            };
+            let mode_changed = s.wallpaper_source != new_mode;
+            s.wallpaper_source = new_mode;
+            s.wallpaper_status = status_text;
+            s.static_pack_count = static_pack_count.max(1);
+            if new_mode == WALLPAPER_STATIC {
+                s.video_rendering = false;
+                s.ever_rendered_video = false;
+                s.aerial_veil.target = 0.0;
+                s.wallpaper_alpha.target = 1.0;
+                if mode_changed {
+                    s.aerial_veil.snap(0.0);
+                    s.wallpaper_alpha.snap(1.0);
+                }
+            } else if mode_changed {
+                s.ever_rendered_video = false;
+                s.aerial_veil.snap(0.0);
+                s.wallpaper_alpha.snap(1.0);
+            }
+            if mode_changed {
+                s.backdrop_filter.reset();
+                if s.cc_page == ControlCenterPage::Wallpaper {
+                    s.cc_sub_idx = if new_mode == WALLPAPER_AERIAL && !s.aerial_installed {
+                        1
+                    } else {
+                        0
+                    };
+                } else {
+                    let sub_count = s.cc_sub_items().len();
+                    s.cc_sub_idx = s.cc_sub_idx.min(sub_count.saturating_sub(1));
+                }
+                let in_onb = s.mode == Mode::Onboarding;
+                let aerial_inst = s.aerial_installed;
+                s.onboarding.sync_wallpaper_flags(in_onb, new_mode, aerial_inst);
+                s.update_focus_targets();
+            }
+        }
+    }
+
+    pub fn submit_static_wallpaper(&self, rgba: Vec<u8>, width: u32, height: u32, crossfade: bool) {
         let (tint, _) = compute_dock_tint_and_clock_shade(&rgba, width, height);
         if let Ok(mut s) = self.state.lock() {
-            s.pending_wallpaper = Some(RawImage { rgba, width, height });
-            if !s.video_rendering {
+            let is_static = s.wallpaper_source == WALLPAPER_STATIC;
+            s.pending_wallpaper = Some(PendingWallpaper {
+                rgba,
+                width,
+                height,
+                crossfade: crossfade && is_static,
+            });
+            if is_static || !s.video_rendering {
                 s.dock_tint.target = tint;
             }
         }
     }
 
     pub fn submit_backdrop_slice(&self, rgba: &[u8], width: u32, height: u32) {
+        if let Ok(s) = self.state.lock() {
+            if s.wallpaper_source == WALLPAPER_STATIC {
+                return;
+            }
+        }
+        let (full_luma, dock_luma) = compute_frame_luma_summary(rgba, width, height);
         let (tint, _) = compute_dock_tint_and_clock_shade(rgba, width, height);
         if let Ok(mut s) = self.state.lock() {
+            if s.wallpaper_source == WALLPAPER_STATIC {
+                return;
+            }
+            match s.backdrop_filter.evaluate(full_luma, dock_luma) {
+                BackdropFilterDecision::HoldCandidate => return,
+                BackdropFilterDecision::AcceptAfterRejectedGlitch => {
+                    s.backdrop_glitch_drops = s.backdrop_glitch_drops.saturating_add(1);
+                    info!(
+                        "Filtered single-frame backdrop brightness glitch (total={})",
+                        s.backdrop_glitch_drops
+                    );
+                }
+                BackdropFilterDecision::Accept => {}
+            }
             if s.backdrop_staging.len() != rgba.len() {
                 s.backdrop_staging.resize(rgba.len(), 0);
             }
@@ -826,17 +1219,23 @@ impl Engine {
 
     pub fn set_video_rendering(&self, rendering: bool) {
         if let Ok(mut s) = self.state.lock() {
+            if s.wallpaper_source == WALLPAPER_STATIC {
+                return;
+            }
             s.video_rendering = rendering;
             if rendering {
                 s.ever_rendered_video = true;
                 s.wallpaper_alpha.target = 0.0;
                 s.aerial_veil.target = 0.0;
-            } else if s.ever_rendered_video {
-                // Keep blurred last frame veil instead of flashing default_wallpaper during Aerial switch.
-                s.wallpaper_alpha.snap(0.0);
-                s.aerial_veil.target = 1.0;
             } else {
-                s.wallpaper_alpha.target = 1.0;
+                s.backdrop_filter.reset();
+                if s.ever_rendered_video {
+                    // Keep blurred last frame veil instead of flashing default_wallpaper during Aerial switch.
+                    s.wallpaper_alpha.snap(0.0);
+                    s.aerial_veil.target = 1.0;
+                } else {
+                    s.wallpaper_alpha.target = 1.0;
+                }
             }
         }
     }
@@ -857,6 +1256,10 @@ impl Engine {
         if let Ok(mut s) = self.state.lock() {
             s.press_down_mode = None;
             s.long_pressed = false;
+            if s.mode == Mode::Onboarding {
+                s.onboarding.release_dips();
+                return;
+            }
             let mode = s.mode;
             if mode == Mode::MoveDock {
                 let SharedState { dock, move_backup_pkgs, .. } = &mut *s;
@@ -867,6 +1270,9 @@ impl Engine {
             }
             s.mode = if s.dock.is_empty() { Mode::Grid } else { Mode::Dock };
             s.cc_return_mode = s.mode;
+            s.cc_page = ControlCenterPage::Main;
+            s.cc_subpage_anim.snap(0.0);
+            s.picker_open.snap(0.0);
             s.update_focus_targets();
         }
     }
@@ -911,14 +1317,32 @@ impl Engine {
                             }
                         }
                         Mode::ControlCenter => {
-                            let idx = s.cc_idx;
-                            s.cc_dip[idx].target = 0.95;
+                            if s.cc_page == ControlCenterPage::Wallpaper {
+                                let idx = s.cc_sub_idx;
+                                if idx < CC_SUB_MAX_ITEMS {
+                                    s.cc_sub_dip[idx].target = 0.95;
+                                }
+                            } else {
+                                let idx = s.cc_idx;
+                                if idx < CC_MAX_ITEMS {
+                                    s.cc_dip[idx].target = 0.95;
+                                }
+                            }
+                        }
+                        Mode::ControlCenterPicker => {
+                            let idx = s.picker_idx;
+                            if idx < PICKER_MAX_ITEMS {
+                                s.picker_dip[idx].target = 0.95;
+                            }
                         }
                         Mode::ContextMenu => {
                             let idx = s.menu_idx;
                             if idx < MENU_MAX_ITEMS {
                                 s.menu_dip[idx].target = 0.95;
                             }
+                        }
+                        Mode::Onboarding => {
+                            s.onboarding.on_press_down();
                         }
                         Mode::MoveDock | Mode::MoveGrid => {}
                     }
@@ -933,29 +1357,57 @@ impl Engine {
                         t.dip.target = 1.0;
                     }
                     if s.open_context_menu() {
-                        return KEY_TICK;
+                        return KEY_PUSH;
                     }
                 }
                 return KEY_HANDLED;
             }
 
             match key_code {
-                KEYCODE_MEDIA_NEXT => return KEY_NEXT_AERIAL,
+                KEYCODE_MEDIA_NEXT => {
+                    return if s.mode == Mode::Onboarding {
+                        KEY_HANDLED
+                    } else {
+                        KEY_NEXT_AERIAL
+                    };
+                }
                 KEYCODE_MENU => {
                     if repeat_count == 0 {
-                        match s.mode {
-                            Mode::ControlCenter => s.mode = s.cc_return_mode,
-                            Mode::ContextMenu => s.mode = s.menu_origin,
+                        let sound = match s.mode {
+                            Mode::ControlCenter | Mode::ControlCenterPicker => {
+                                s.mode = s.cc_return_mode;
+                                s.cc_page = ControlCenterPage::Main;
+                                s.picker_open.snap(0.0);
+                                KEY_BACK
+                            }
+                            Mode::ContextMenu => {
+                                s.mode = s.menu_origin;
+                                KEY_BACK
+                            }
                             Mode::Dock | Mode::Grid | Mode::Hidden => {
                                 s.cc_return_mode = s.mode;
+                                s.cc_page = ControlCenterPage::Main;
+                                s.cc_subpage_anim.snap(0.0);
+                                s.picker_open.snap(0.0);
                                 s.mode = Mode::ControlCenter;
+                                KEY_PUSH
                             }
-                            Mode::MoveDock | Mode::MoveGrid => return KEY_HANDLED,
-                        }
+                            Mode::MoveDock | Mode::MoveGrid | Mode::Onboarding => return KEY_HANDLED,
+                        };
                         s.update_focus_targets();
-                        return KEY_TICK;
+                        return sound;
                     }
                     return KEY_HANDLED;
+                }
+                KEYCODE_BACK | KEYCODE_DPAD_LEFT | KEYCODE_DPAD_RIGHT | KEYCODE_DPAD_UP | KEYCODE_DPAD_DOWN
+                    if s.mode == Mode::Onboarding =>
+                {
+                    let is_def = s.is_default_launcher;
+                    let wp_src = s.wallpaper_source;
+                    let aerial_inst = s.aerial_installed;
+                    let code = s.onboarding.handle_dpad(key_code, repeat_count, is_def, wp_src, aerial_inst);
+                    s.update_focus_targets();
+                    return code;
                 }
                 KEYCODE_BACK => {
                     match s.mode {
@@ -986,8 +1438,17 @@ impl Engine {
                             s.update_focus_targets();
                             return KEY_BACK;
                         }
+                        Mode::ControlCenterPicker => {
+                            s.mode = Mode::ControlCenter;
+                            s.update_focus_targets();
+                            return KEY_BACK;
+                        }
                         Mode::ControlCenter => {
-                            s.mode = s.cc_return_mode;
+                            if s.cc_page == ControlCenterPage::Wallpaper {
+                                s.cc_page = ControlCenterPage::Main;
+                            } else {
+                                s.mode = s.cc_return_mode;
+                            }
                             s.update_focus_targets();
                             return KEY_BACK;
                         }
@@ -1006,126 +1467,274 @@ impl Engine {
                     }
                 }
                 KEYCODE_DPAD_LEFT => match s.mode {
-                    Mode::MoveDock if s.dock_idx > 0 => {
-                        let idx = s.dock_idx;
-                        s.dock.swap(idx, idx - 1);
-                        s.dock_idx -= 1;
-                        s.update_focus_targets();
-                        return KEY_TICK;
+                    Mode::MoveDock => {
+                        if s.dock_idx > 0 {
+                            let idx = s.dock_idx;
+                            s.dock.swap(idx, idx - 1);
+                            s.dock_idx -= 1;
+                            s.update_focus_targets();
+                            return KEY_TICK;
+                        } else if repeat_count == 0 && !s.dock.is_empty() {
+                            let idx = s.dock_idx;
+                            if let Some(t) = s.dock.get_mut(idx) {
+                                t.tilt_x.impulse(-0.85);
+                            }
+                            return KEY_BUMP;
+                        }
+                        return KEY_HANDLED;
                     }
-                    Mode::MoveGrid if s.grid_idx > 0 => {
-                        let idx = s.grid_idx;
-                        s.grid.swap(idx, idx - 1);
-                        s.grid_idx -= 1;
-                        s.update_focus_targets();
-                        return KEY_TICK;
+                    Mode::MoveGrid => {
+                        if s.grid_idx > 0 {
+                            let idx = s.grid_idx;
+                            s.grid.swap(idx, idx - 1);
+                            s.grid_idx -= 1;
+                            s.update_focus_targets();
+                            return KEY_TICK;
+                        } else if repeat_count == 0 && !s.grid.is_empty() {
+                            let idx = s.grid_idx;
+                            if let Some(t) = s.grid.get_mut(idx) {
+                                t.tilt_x.impulse(-0.85);
+                            }
+                            return KEY_BUMP;
+                        }
+                        return KEY_HANDLED;
                     }
+                    Mode::ControlCenterPicker => return KEY_HANDLED,
                     Mode::ControlCenter => {
-                        s.mode = s.cc_return_mode;
+                        if s.cc_page == ControlCenterPage::Wallpaper {
+                            s.cc_page = ControlCenterPage::Main;
+                        } else {
+                            s.mode = s.cc_return_mode;
+                        }
                         s.update_focus_targets();
                         return KEY_BACK;
                     }
-                    Mode::Dock if s.dock_idx > 0 => {
-                        s.dock_idx -= 1;
-                        let idx = s.dock_idx;
-                        if let Some(t) = s.dock.get_mut(idx) {
-                            t.tilt_x.impulse(-1.6);
+                    Mode::Dock => {
+                        if s.dock_idx > 0 {
+                            s.dock_idx -= 1;
+                            let idx = s.dock_idx;
+                            if let Some(t) = s.dock.get_mut(idx) {
+                                t.tilt_x.impulse(-1.6);
+                            }
+                            s.update_focus_targets();
+                            return KEY_TICK;
+                        } else if repeat_count == 0 && !s.dock.is_empty() {
+                            let idx = s.dock_idx;
+                            if let Some(t) = s.dock.get_mut(idx) {
+                                t.tilt_x.impulse(-0.85);
+                            }
+                            return KEY_BUMP;
                         }
-                        s.update_focus_targets();
-                        return KEY_TICK;
+                        return KEY_HANDLED;
                     }
-                    Mode::Grid if s.grid_idx % COLS > 0 => {
-                        s.grid_idx -= 1;
-                        let idx = s.grid_idx;
-                        if let Some(t) = s.grid.get_mut(idx) {
-                            t.tilt_x.impulse(-1.6);
+                    Mode::Grid => {
+                        if s.grid_idx % COLS > 0 {
+                            s.grid_idx -= 1;
+                            let idx = s.grid_idx;
+                            if let Some(t) = s.grid.get_mut(idx) {
+                                t.tilt_x.impulse(-1.6);
+                            }
+                            s.update_focus_targets();
+                            return KEY_TICK;
+                        } else if repeat_count == 0 && !s.grid.is_empty() {
+                            let idx = s.grid_idx;
+                            if let Some(t) = s.grid.get_mut(idx) {
+                                t.tilt_x.impulse(-0.85);
+                            }
+                            return KEY_BUMP;
                         }
-                        s.update_focus_targets();
-                        return KEY_TICK;
+                        return KEY_HANDLED;
                     }
-                    Mode::Hidden if s.hidden_idx % COLS > 0 => {
-                        s.hidden_idx -= 1;
-                        let idx = s.hidden_idx;
-                        if let Some(t) = s.hidden.get_mut(idx) {
-                            t.tilt_x.impulse(-1.6);
+                    Mode::Hidden => {
+                        if s.hidden_idx % COLS > 0 {
+                            s.hidden_idx -= 1;
+                            let idx = s.hidden_idx;
+                            if let Some(t) = s.hidden.get_mut(idx) {
+                                t.tilt_x.impulse(-1.6);
+                            }
+                            s.update_focus_targets();
+                            return KEY_TICK;
+                        } else if repeat_count == 0 && !s.hidden.is_empty() {
+                            let idx = s.hidden_idx;
+                            if let Some(t) = s.hidden.get_mut(idx) {
+                                t.tilt_x.impulse(-0.85);
+                            }
+                            return KEY_BUMP;
                         }
-                        s.update_focus_targets();
-                        return KEY_TICK;
+                        return KEY_HANDLED;
                     }
                     _ => return KEY_HANDLED,
                 },
                 KEYCODE_DPAD_RIGHT => match s.mode {
-                    Mode::MoveDock if s.dock_idx + 1 < s.dock.len() => {
-                        let idx = s.dock_idx;
-                        s.dock.swap(idx, idx + 1);
-                        s.dock_idx += 1;
-                        s.update_focus_targets();
-                        return KEY_TICK;
-                    }
-                    Mode::MoveGrid if s.grid_idx + 1 < s.grid.len() => {
-                        let idx = s.grid_idx;
-                        s.grid.swap(idx, idx + 1);
-                        s.grid_idx += 1;
-                        s.update_focus_targets();
-                        return KEY_TICK;
-                    }
-                    Mode::Dock if s.dock_idx + 1 < s.dock.len() => {
-                        s.dock_idx += 1;
-                        let idx = s.dock_idx;
-                        if let Some(t) = s.dock.get_mut(idx) {
-                            t.tilt_x.impulse(1.6);
+                    Mode::MoveDock => {
+                        if s.dock_idx + 1 < s.dock.len() {
+                            let idx = s.dock_idx;
+                            s.dock.swap(idx, idx + 1);
+                            s.dock_idx += 1;
+                            s.update_focus_targets();
+                            return KEY_TICK;
+                        } else if repeat_count == 0 && !s.dock.is_empty() {
+                            let idx = s.dock_idx;
+                            if let Some(t) = s.dock.get_mut(idx) {
+                                t.tilt_x.impulse(0.85);
+                            }
+                            return KEY_BUMP;
                         }
-                        s.update_focus_targets();
-                        return KEY_TICK;
+                        return KEY_HANDLED;
                     }
-                    Mode::Grid if s.grid_idx % COLS + 1 < COLS && s.grid_idx + 1 < s.grid.len() => {
-                        s.grid_idx += 1;
-                        let idx = s.grid_idx;
-                        if let Some(t) = s.grid.get_mut(idx) {
-                            t.tilt_x.impulse(1.6);
+                    Mode::MoveGrid => {
+                        if s.grid_idx + 1 < s.grid.len() {
+                            let idx = s.grid_idx;
+                            s.grid.swap(idx, idx + 1);
+                            s.grid_idx += 1;
+                            s.update_focus_targets();
+                            return KEY_TICK;
+                        } else if repeat_count == 0 && !s.grid.is_empty() {
+                            let idx = s.grid_idx;
+                            if let Some(t) = s.grid.get_mut(idx) {
+                                t.tilt_x.impulse(0.85);
+                            }
+                            return KEY_BUMP;
                         }
-                        s.update_focus_targets();
-                        return KEY_TICK;
+                        return KEY_HANDLED;
                     }
-                    Mode::Hidden if s.hidden_idx % COLS + 1 < COLS && s.hidden_idx + 1 < s.hidden.len() => {
-                        s.hidden_idx += 1;
-                        let idx = s.hidden_idx;
-                        if let Some(t) = s.hidden.get_mut(idx) {
-                            t.tilt_x.impulse(1.6);
-                        }
+                    Mode::ControlCenterPicker => {
+                        s.mode = Mode::ControlCenter;
                         s.update_focus_targets();
-                        return KEY_TICK;
+                        return KEY_BACK;
+                    }
+                    Mode::ControlCenter => {
+                        if repeat_count == 0 {
+                            return KEY_BUMP;
+                        }
+                        return KEY_HANDLED;
+                    }
+                    Mode::Dock => {
+                        if s.dock_idx + 1 < s.dock.len() {
+                            s.dock_idx += 1;
+                            let idx = s.dock_idx;
+                            if let Some(t) = s.dock.get_mut(idx) {
+                                t.tilt_x.impulse(1.6);
+                            }
+                            s.update_focus_targets();
+                            return KEY_TICK;
+                        } else if repeat_count == 0 && !s.dock.is_empty() {
+                            let idx = s.dock_idx;
+                            if let Some(t) = s.dock.get_mut(idx) {
+                                t.tilt_x.impulse(0.85);
+                            }
+                            return KEY_BUMP;
+                        }
+                        return KEY_HANDLED;
+                    }
+                    Mode::Grid => {
+                        if s.grid_idx % COLS + 1 < COLS && s.grid_idx + 1 < s.grid.len() {
+                            s.grid_idx += 1;
+                            let idx = s.grid_idx;
+                            if let Some(t) = s.grid.get_mut(idx) {
+                                t.tilt_x.impulse(1.6);
+                            }
+                            s.update_focus_targets();
+                            return KEY_TICK;
+                        } else if repeat_count == 0 && !s.grid.is_empty() {
+                            let idx = s.grid_idx;
+                            if let Some(t) = s.grid.get_mut(idx) {
+                                t.tilt_x.impulse(0.85);
+                            }
+                            return KEY_BUMP;
+                        }
+                        return KEY_HANDLED;
+                    }
+                    Mode::Hidden => {
+                        if s.hidden_idx % COLS + 1 < COLS && s.hidden_idx + 1 < s.hidden.len() {
+                            s.hidden_idx += 1;
+                            let idx = s.hidden_idx;
+                            if let Some(t) = s.hidden.get_mut(idx) {
+                                t.tilt_x.impulse(1.6);
+                            }
+                            s.update_focus_targets();
+                            return KEY_TICK;
+                        } else if repeat_count == 0 && !s.hidden.is_empty() {
+                            let idx = s.hidden_idx;
+                            if let Some(t) = s.hidden.get_mut(idx) {
+                                t.tilt_x.impulse(0.85);
+                            }
+                            return KEY_BUMP;
+                        }
+                        return KEY_HANDLED;
                     }
                     _ => return KEY_HANDLED,
                 },
                 KEYCODE_DPAD_UP => match s.mode {
-                    Mode::MoveGrid if s.grid_idx >= COLS => {
-                        let from = s.grid_idx;
-                        let to = from - COLS;
-                        let tile = s.grid.remove(from);
-                        s.grid.insert(to, tile);
-                        s.grid_idx = to;
-                        s.update_focus_targets();
-                        return KEY_TICK;
+                    Mode::MoveGrid => {
+                        if s.grid_idx >= COLS {
+                            let from = s.grid_idx;
+                            let to = from - COLS;
+                            let tile = s.grid.remove(from);
+                            s.grid.insert(to, tile);
+                            s.grid_idx = to;
+                            s.update_focus_targets();
+                            return KEY_TICK;
+                        } else if repeat_count == 0 && !s.grid.is_empty() {
+                            let idx = s.grid_idx;
+                            if let Some(t) = s.grid.get_mut(idx) {
+                                t.tilt_y.impulse(-0.85);
+                            }
+                            return KEY_BUMP;
+                        }
+                        return KEY_HANDLED;
                     }
-                    Mode::ContextMenu if s.menu_idx > 0 => {
-                        s.menu_idx -= 1;
-                        s.update_focus_targets();
-                        return KEY_TICK;
+                    Mode::ContextMenu => {
+                        if s.menu_idx > 0 {
+                            s.menu_idx -= 1;
+                            s.update_focus_targets();
+                            return KEY_TICK_SMALL;
+                        } else if repeat_count == 0 {
+                            return KEY_BUMP;
+                        }
+                        return KEY_HANDLED;
                     }
                     Mode::Dock => {
                         if repeat_count == 0 {
                             s.cc_return_mode = Mode::Dock;
+                            s.cc_page = ControlCenterPage::Main;
+                            s.cc_subpage_anim.snap(0.0);
+                            s.picker_open.snap(0.0);
                             s.mode = Mode::ControlCenter;
                             s.update_focus_targets();
-                            return KEY_TICK;
+                            return KEY_PUSH;
                         }
                         return KEY_HANDLED;
                     }
-                    Mode::ControlCenter if s.cc_idx > 0 => {
-                        s.cc_idx -= 1;
-                        s.update_focus_targets();
-                        return KEY_TICK;
+                    Mode::ControlCenterPicker => {
+                        if s.picker_idx > 0 {
+                            s.picker_idx -= 1;
+                            s.update_focus_targets();
+                            return KEY_TICK_SMALL;
+                        } else if repeat_count == 0 {
+                            return KEY_BUMP;
+                        }
+                        return KEY_HANDLED;
+                    }
+                    Mode::ControlCenter if s.cc_page == ControlCenterPage::Wallpaper => {
+                        if s.cc_sub_idx > 0 {
+                            s.cc_sub_idx -= 1;
+                            s.update_focus_targets();
+                            return KEY_TICK_SMALL;
+                        } else if repeat_count == 0 {
+                            return KEY_BUMP;
+                        }
+                        return KEY_HANDLED;
+                    }
+                    Mode::ControlCenter if s.cc_page == ControlCenterPage::Main => {
+                        if s.cc_idx > 0 {
+                            s.cc_idx -= 1;
+                            s.update_focus_targets();
+                            return KEY_TICK_SMALL;
+                        } else if repeat_count == 0 {
+                            return KEY_BUMP;
+                        }
+                        return KEY_HANDLED;
                     }
                     Mode::Grid => {
                         if s.grid_idx >= COLS {
@@ -1135,49 +1744,114 @@ impl Engine {
                                 t.tilt_y.impulse(-1.6);
                             }
                             s.update_focus_targets();
+                            return KEY_TICK;
                         } else if !s.dock.is_empty() {
                             s.mode = Mode::Dock;
                             s.dock_idx = s.grid_idx.min(s.dock.len() - 1);
                             s.update_focus_targets();
+                            return KEY_TICK;
+                        } else if repeat_count == 0 && !s.grid.is_empty() {
+                            let idx = s.grid_idx;
+                            if let Some(t) = s.grid.get_mut(idx) {
+                                t.tilt_y.impulse(-0.85);
+                            }
+                            return KEY_BUMP;
                         }
-                        return KEY_TICK;
+                        return KEY_HANDLED;
                     }
-                    Mode::Hidden if s.hidden_idx >= COLS => {
-                        s.hidden_idx -= COLS;
-                        let idx = s.hidden_idx;
-                        if let Some(t) = s.hidden.get_mut(idx) {
-                            t.tilt_y.impulse(-1.6);
+                    Mode::Hidden => {
+                        if s.hidden_idx >= COLS {
+                            s.hidden_idx -= COLS;
+                            let idx = s.hidden_idx;
+                            if let Some(t) = s.hidden.get_mut(idx) {
+                                t.tilt_y.impulse(-1.6);
+                            }
+                            s.update_focus_targets();
+                            return KEY_TICK;
+                        } else if repeat_count == 0 && !s.hidden.is_empty() {
+                            let idx = s.hidden_idx;
+                            if let Some(t) = s.hidden.get_mut(idx) {
+                                t.tilt_y.impulse(-0.85);
+                            }
+                            return KEY_BUMP;
                         }
-                        s.update_focus_targets();
-                        return KEY_TICK;
+                        return KEY_HANDLED;
                     }
                     _ => return KEY_HANDLED,
                 },
                 KEYCODE_DPAD_DOWN => match s.mode {
-                    Mode::MoveGrid if s.grid_idx + 1 < s.grid.len() => {
-                        let from = s.grid_idx;
-                        let to = (from + COLS).min(s.grid.len() - 1);
-                        let tile = s.grid.remove(from);
-                        s.grid.insert(to, tile);
-                        s.grid_idx = to;
-                        s.update_focus_targets();
-                        return KEY_TICK;
+                    Mode::MoveGrid => {
+                        if s.grid_idx + 1 < s.grid.len() {
+                            let from = s.grid_idx;
+                            let to = (from + COLS).min(s.grid.len() - 1);
+                            let tile = s.grid.remove(from);
+                            s.grid.insert(to, tile);
+                            s.grid_idx = to;
+                            s.update_focus_targets();
+                            return KEY_TICK;
+                        } else if repeat_count == 0 && !s.grid.is_empty() {
+                            let idx = s.grid_idx;
+                            if let Some(t) = s.grid.get_mut(idx) {
+                                t.tilt_y.impulse(0.85);
+                            }
+                            return KEY_BUMP;
+                        }
+                        return KEY_HANDLED;
                     }
-                    Mode::ContextMenu if s.menu_idx + 1 < s.menu_items.len() => {
-                        s.menu_idx += 1;
-                        s.update_focus_targets();
-                        return KEY_TICK;
+                    Mode::ContextMenu => {
+                        if s.menu_idx + 1 < s.menu_items.len() {
+                            s.menu_idx += 1;
+                            s.update_focus_targets();
+                            return KEY_TICK_SMALL;
+                        } else if repeat_count == 0 {
+                            return KEY_BUMP;
+                        }
+                        return KEY_HANDLED;
                     }
-                    Mode::ControlCenter if s.cc_idx + 1 < CC_ITEMS => {
-                        s.cc_idx += 1;
-                        s.update_focus_targets();
-                        return KEY_TICK;
+                    Mode::ControlCenterPicker => {
+                        if s.picker_idx + 1 < s.picker_count() {
+                            s.picker_idx += 1;
+                            s.update_focus_targets();
+                            return KEY_TICK_SMALL;
+                        } else if repeat_count == 0 {
+                            return KEY_BUMP;
+                        }
+                        return KEY_HANDLED;
                     }
-                    Mode::Dock if !s.grid.is_empty() => {
-                        s.mode = Mode::Grid;
-                        s.grid_idx = s.dock_idx.min(COLS - 1).min(s.grid.len() - 1);
-                        s.update_focus_targets();
-                        return KEY_TICK;
+                    Mode::ControlCenter if s.cc_page == ControlCenterPage::Wallpaper => {
+                        if s.cc_sub_idx + 1 < s.cc_sub_items().len() {
+                            s.cc_sub_idx += 1;
+                            s.update_focus_targets();
+                            return KEY_TICK_SMALL;
+                        } else if repeat_count == 0 {
+                            return KEY_BUMP;
+                        }
+                        return KEY_HANDLED;
+                    }
+                    Mode::ControlCenter if s.cc_page == ControlCenterPage::Main => {
+                        if s.cc_idx + 1 < s.cc_items().len() {
+                            s.cc_idx += 1;
+                            s.update_focus_targets();
+                            return KEY_TICK_SMALL;
+                        } else if repeat_count == 0 {
+                            return KEY_BUMP;
+                        }
+                        return KEY_HANDLED;
+                    }
+                    Mode::Dock => {
+                        if !s.grid.is_empty() {
+                            s.mode = Mode::Grid;
+                            s.grid_idx = s.dock_idx.min(COLS - 1).min(s.grid.len() - 1);
+                            s.update_focus_targets();
+                            return KEY_TICK;
+                        } else if repeat_count == 0 && !s.dock.is_empty() {
+                            let idx = s.dock_idx;
+                            if let Some(t) = s.dock.get_mut(idx) {
+                                t.tilt_y.impulse(0.85);
+                            }
+                            return KEY_BUMP;
+                        }
+                        return KEY_HANDLED;
                     }
                     Mode::Grid => {
                         let next = s.grid_idx + COLS;
@@ -1198,6 +1872,12 @@ impl Engine {
                             }
                             s.update_focus_targets();
                             return KEY_TICK;
+                        } else if repeat_count == 0 && !s.grid.is_empty() {
+                            let idx = s.grid_idx;
+                            if let Some(t) = s.grid.get_mut(idx) {
+                                t.tilt_y.impulse(0.85);
+                            }
+                            return KEY_BUMP;
                         }
                         return KEY_HANDLED;
                     }
@@ -1220,6 +1900,12 @@ impl Engine {
                             }
                             s.update_focus_targets();
                             return KEY_TICK;
+                        } else if repeat_count == 0 && !s.hidden.is_empty() {
+                            let idx = s.hidden_idx;
+                            if let Some(t) = s.hidden.get_mut(idx) {
+                                t.tilt_y.impulse(0.85);
+                            }
+                            return KEY_BUMP;
                         }
                         return KEY_HANDLED;
                     }
@@ -1231,17 +1917,38 @@ impl Engine {
             let down_mode = s.press_down_mode.take();
             let was_long = s.long_pressed;
             s.long_pressed = false;
-            let SharedState { dock, grid, hidden, cc_dip, menu_dip, .. } = &mut *s;
+            let SharedState { dock, grid, hidden, cc_dip, cc_sub_dip, picker_dip, menu_dip, .. } = &mut *s;
             for t in dock.iter_mut().chain(grid.iter_mut()).chain(hidden.iter_mut()) {
                 t.dip.target = 1.0;
             }
-            for d in cc_dip.iter_mut().chain(menu_dip.iter_mut()) {
+            for d in cc_dip.iter_mut().chain(cc_sub_dip.iter_mut()).chain(picker_dip.iter_mut()).chain(menu_dip.iter_mut()) {
                 d.target = 1.0;
             }
+            s.onboarding.release_dips();
             if was_long || down_mode != Some(s.mode) {
                 return KEY_HANDLED;
             }
             return match s.mode {
+                Mode::Onboarding => {
+                    let is_def = s.is_default_launcher;
+                    let wp_src = s.wallpaper_source;
+                    match s.onboarding.handle_select(is_def, wp_src) {
+                        OnboardingSelectResult::Action(code) => {
+                            s.update_focus_targets();
+                            code
+                        }
+                        OnboardingSelectResult::Complete => {
+                            s.mode = if s.dock.is_empty() && !s.grid.is_empty() {
+                                Mode::Grid
+                            } else {
+                                Mode::Dock
+                            };
+                            s.cc_return_mode = s.mode;
+                            s.update_focus_targets();
+                            KEY_ONBOARDING_COMPLETE
+                        }
+                    }
+                }
                 Mode::Dock => {
                     if let Some(t) = s.dock.get(s.dock_idx) {
                         s.pending_launch = Some(t.package_name.clone());
@@ -1258,7 +1965,7 @@ impl Engine {
                         KEY_CLICK
                     }
                 }
-                Mode::Hidden => KEY_HANDLED,
+                Mode::Hidden => KEY_BUMP,
                 Mode::MoveDock => {
                     s.mode = Mode::Dock;
                     s.update_focus_targets();
@@ -1278,39 +1985,122 @@ impl Engine {
                         KEY_CLICK
                     }
                 }
-                Mode::ControlCenter => match s.cc_idx {
-                    0 => KEY_NEXT_AERIAL,
-                    1 => {
-                        s.aerial_interval_min = match s.aerial_interval_min {
-                            5 => 15,
-                            15 => 30,
-                            30 => 0,
-                            _ => 5,
+                Mode::ControlCenterPicker => match s.picker_kind {
+                    PickerKind::WallpaperSource => {
+                        let chosen = if s.picker_idx == 1 { WALLPAPER_STATIC } else { WALLPAPER_AERIAL };
+                        s.mode = Mode::ControlCenter;
+                        s.cc_sub_idx = if chosen == WALLPAPER_AERIAL && !s.aerial_installed {
+                            1
+                        } else {
+                            0
                         };
-                        KEY_TOGGLE_ROTATION
+                        s.update_focus_targets();
+                        if chosen == s.wallpaper_source {
+                            KEY_CLICK
+                        } else if chosen == WALLPAPER_STATIC {
+                            KEY_SELECT_WALLPAPER_STATIC
+                        } else {
+                            KEY_SELECT_WALLPAPER_AERIAL
+                        }
                     }
-                    2 => {
+                    PickerKind::Rotation => {
+                        let chosen_min = match s.picker_idx {
+                            0 => 5,
+                            1 => 15,
+                            2 => 30,
+                            _ => 0,
+                        };
+                        s.mode = Mode::ControlCenter;
+                        s.update_focus_targets();
+                        if chosen_min == s.aerial_interval_min {
+                            KEY_CLICK
+                        } else {
+                            s.aerial_interval_min = chosen_min;
+                            KEY_TOGGLE_ROTATION
+                        }
+                    }
+                },
+                Mode::ControlCenter if s.cc_page == ControlCenterPage::Wallpaper => {
+                    let drawer_y = if s.cc_items().len() > 6 { 18.0 } else { CC_Y };
+                    match s.cc_sub_items().get(s.cc_sub_idx).copied() {
+                        Some(WallpaperSubItem::Source) => {
+                            let initial_idx = if s.wallpaper_source == WALLPAPER_STATIC { 1 } else { 0 };
+                            s.picker_kind = PickerKind::WallpaperSource;
+                            s.picker_idx = initial_idx;
+                            s.picker_anchor_y = drawer_y + 98.0 + s.cc_sub_idx as f32 * (52.0 + 8.0);
+                            for i in 0..PICKER_MAX_ITEMS {
+                                s.picker_lit[i].snap(if i == initial_idx { 1.0 } else { 0.0 });
+                                s.picker_dip[i].snap(1.0);
+                            }
+                            if s.picker_open.value < 0.01 {
+                                s.picker_open.snap(0.0);
+                                s.picker_open.velocity = 1.4;
+                            }
+                            s.mode = Mode::ControlCenterPicker;
+                            s.update_focus_targets();
+                            KEY_PUSH
+                        }
+                        Some(WallpaperSubItem::InstallAerialViews) => KEY_INSTALL_AERIAL_VIEWS,
+                        Some(WallpaperSubItem::NextWallpaper) => KEY_NEXT_AERIAL,
+                        Some(WallpaperSubItem::Rotation) => {
+                            let initial_idx = match s.aerial_interval_min {
+                                5 => 0,
+                                15 => 1,
+                                30 => 2,
+                                _ => 3,
+                            };
+                            s.picker_kind = PickerKind::Rotation;
+                            s.picker_idx = initial_idx;
+                            s.picker_anchor_y = drawer_y + 98.0 + s.cc_sub_idx as f32 * (52.0 + 8.0);
+                            for i in 0..PICKER_MAX_ITEMS {
+                                s.picker_lit[i].snap(if i == initial_idx { 1.0 } else { 0.0 });
+                                s.picker_dip[i].snap(1.0);
+                            }
+                            if s.picker_open.value < 0.01 {
+                                s.picker_open.snap(0.0);
+                                s.picker_open.velocity = 1.4;
+                            }
+                            s.mode = Mode::ControlCenterPicker;
+                            s.update_focus_targets();
+                            KEY_PUSH
+                        }
+                        None => KEY_CLICK,
+                    }
+                }
+                Mode::ControlCenter => match s.cc_items().get(s.cc_idx).copied() {
+                    Some(ControlCenterItem::Update) => KEY_INSTALL_UPDATE,
+                    Some(ControlCenterItem::WallpaperMenu) => {
+                        s.cc_page = ControlCenterPage::Wallpaper;
+                        s.cc_sub_idx = 0;
+                        for i in 0..CC_SUB_MAX_ITEMS {
+                            s.cc_sub_lit[i].snap(if i == 0 { 1.0 } else { 0.0 });
+                            s.cc_sub_dip[i].snap(1.0);
+                        }
+                        s.update_focus_targets();
+                        KEY_PUSH
+                    }
+                    Some(ControlCenterItem::FocusStyle) => {
                         s.glow_mode = (s.glow_mode + 1) % 3;
                         KEY_TOGGLE_GLOW
                     }
-                    3 => {
+                    Some(ControlCenterItem::Sounds) => {
                         s.sounds_enabled = !s.sounds_enabled;
                         KEY_TOGGLE_SOUNDS
                     }
-                    4 => {
+                    Some(ControlCenterItem::HiddenApps) => {
                         if s.hidden.is_empty() {
-                            KEY_CLICK
+                            KEY_BUMP
                         } else {
                             s.hidden_idx = 0;
                             s.hidden_scroll.snap(0.0);
                             s.mode = Mode::Hidden;
                             s.update_focus_targets();
-                            KEY_TICK
+                            KEY_PUSH
                         }
                     }
-                    5 => KEY_DEFAULT_LAUNCHER,
-                    6 => KEY_OPEN_SETTINGS,
-                    _ => KEY_CLICK,
+                    Some(ControlCenterItem::DefaultLauncher) => KEY_DEFAULT_LAUNCHER,
+                    Some(ControlCenterItem::TvSettings) => KEY_OPEN_SETTINGS,
+                    None => KEY_CLICK,
                 },
             };
         }
@@ -1336,7 +2126,7 @@ impl Engine {
             return;
         };
 
-        let (pending_tiles, pending_wallpaper, backdrop_dims, need_heavy, trim_requested) = {
+        let (pending_tiles, pending_wallpaper, is_static_mode, video_rendering_now, backdrop_dims, need_heavy, trim_requested) = {
             let mut s = self.state.lock().unwrap();
             let mut tiles = Vec::with_capacity(MAX_UPLOADS_PER_FRAME);
             for _ in 0..MAX_UPLOADS_PER_FRAME {
@@ -1347,6 +2137,8 @@ impl Engine {
                 }
             }
             let wp = s.pending_wallpaper.take();
+            let is_static_mode = s.wallpaper_source == WALLPAPER_STATIC;
+            let video_rendering_now = s.video_rendering;
             let trim = std::mem::take(&mut s.trim_requested);
 
             if s.mode == Mode::MoveDock || s.mode == Mode::MoveGrid {
@@ -1358,20 +2150,31 @@ impl Engine {
             s.hidden_scroll.step(dt);
             s.hidden_open.step(dt);
             s.cc_open.step(dt);
+            s.cc_subpage_anim.step(dt);
+            s.picker_open.step(dt);
             s.menu_open.step(dt);
+            s.onboarding.step_springs(dt);
             s.dock_tint.step(dt);
             s.wallpaper_alpha.step(dt);
             s.aerial_veil.step(dt);
-            let SharedState { dock, grid, hidden, cc_lit, cc_dip, menu_lit, menu_dip, .. } = &mut *s;
+            let SharedState { dock, grid, hidden, cc_lit, cc_dip, cc_sub_lit, cc_sub_dip, picker_lit, picker_dip, menu_lit, menu_dip, .. } = &mut *s;
             for t in dock.iter_mut().chain(grid.iter_mut()).chain(hidden.iter_mut()) {
                 t.lit.step(dt);
                 t.dip.step(dt);
                 t.tilt_x.step(dt);
                 t.tilt_y.step(dt);
             }
-            for i in 0..CC_ITEMS {
+            for i in 0..CC_MAX_ITEMS {
                 cc_lit[i].step(dt);
                 cc_dip[i].step(dt);
+            }
+            for i in 0..CC_SUB_MAX_ITEMS {
+                cc_sub_lit[i].step(dt);
+                cc_sub_dip[i].step(dt);
+            }
+            for i in 0..PICKER_MAX_ITEMS {
+                picker_lit[i].step(dt);
+                picker_dip[i].step(dt);
             }
             for i in 0..MENU_MAX_ITEMS {
                 menu_lit[i].step(dt);
@@ -1388,7 +2191,7 @@ impl Engine {
                 None
             };
 
-            (tiles, wp, bg_dims, need_heavy, trim)
+            (tiles, wp, is_static_mode, video_rendering_now, bg_dims, need_heavy, trim)
         };
 
         unsafe {
@@ -1398,7 +2201,7 @@ impl Engine {
                 info!("Trim memory: cleared glyph atlas cache");
             }
             if let Some(wp) = pending_wallpaper {
-                r.upload_default_wallpaper(wp.width, wp.height, &wp.rgba);
+                r.upload_static_wallpaper(wp.width, wp.height, &wp.rgba, wp.crossfade, is_static_mode || !video_rendering_now, need_heavy);
             }
             if let Some((bw, bh)) = backdrop_dims {
                 let buf = std::mem::take(&mut r.backdrop_upload_buf);
@@ -1417,6 +2220,8 @@ impl Engine {
                 r.upload_tile_texture(&item.package_name, item.width, item.height, &item.rgba);
             }
 
+            r.step_wallpaper_blend(dt);
+
             if r.blur_blend < 1.0 {
                 r.blur_blend = (r.blur_blend + dt / 0.34).min(1.0);
                 r.blur_mix_dirty = true;
@@ -1426,18 +2231,21 @@ impl Engine {
                 r.ensure_heavy_blur();
             }
 
-            let (grid_blur_check, hidden_open_now) = self
+            let (grid_blur_check, hidden_open_now, wallpaper_opaque) = self
                 .state
                 .lock()
-                .map(|st| (
-                    (st.home_scroll.value / DOCK_SCROLL_DIST).clamp(0.0, 1.0),
-                    st.hidden_open.value.clamp(0.0, 1.0),
-                ))
-                .unwrap_or((0.0, 0.0));
+                .map(|st| {
+                    let gb = (st.home_scroll.value / DOCK_SCROLL_DIST).clamp(0.0, 1.0);
+                    let ho = st.hidden_open.value.clamp(0.0, 1.0);
+                    let ov = gb.max(ho);
+                    let wa = st.wallpaper_alpha.value.clamp(0.0, 1.0);
+                    (gb, ho, wa >= 0.999 && ov < 0.995 && r.wallpaper_curr.is_some())
+                })
+                .unwrap_or((0.0, 0.0, false));
             let opaque_overlay = grid_blur_check >= 0.999 || hidden_open_now >= 0.999;
             r.ensure_mixed_blur();
 
-            r.begin_frame(!opaque_overlay);
+            r.begin_frame(!(opaque_overlay || wallpaper_opaque));
 
             let s = self.state.lock().unwrap();
             if !r.glyphs_prewarmed {
@@ -1452,6 +2260,9 @@ impl Engine {
             let overlay_open = grid_blur.max(hidden_open);
             let cc_open = s.cc_open.value.clamp(0.0, 1.0);
             let menu_raw = s.menu_open.value;
+            let onb_raw = s.onboarding.open.value;
+            let onb_alpha = onb_raw.clamp(0.0, 1.0);
+            let home_vis = (1.0 - onb_alpha * 1.35).clamp(0.0, 1.0);
             let wallpaper_alpha = s.wallpaper_alpha.value.clamp(0.0, 1.0);
             let aerial_veil = s.aerial_veil.value.clamp(0.0, 1.0);
             let dock_tint = s.dock_tint.value;
@@ -1463,16 +2274,45 @@ impl Engine {
             let glow_mode = s.glow_mode;
             let sounds_enabled = s.sounds_enabled;
             let aerial_interval_min = s.aerial_interval_min;
+            let aerial_installed = s.aerial_installed;
+            let wallpaper_source = s.wallpaper_source;
+            let wallpaper_status = s.wallpaper_status.clone();
+            let static_pack_count = s.static_pack_count;
+            let is_static = wallpaper_source == WALLPAPER_STATIC;
             let is_default_launcher = s.is_default_launcher;
+            let uses_accessibility_override = s.uses_accessibility_override;
             let display_hz = s.display_hz;
+            let onb_draw = s.onboarding.draw_data(
+                is_default_launcher,
+                uses_accessibility_override,
+                wallpaper_source,
+                aerial_installed,
+                static_pack_count,
+                wallpaper_status.clone(),
+            );
+            let app_version = s.app_version.clone();
+            let update_state = s.update_state;
+            let update_version = s.update_version.clone();
+            let update_subtitle = s.update_subtitle.clone();
+            let update_progress = s.update_progress;
+            let cc_items = s.cc_items();
+            let cc_sub_items = s.cc_sub_items();
             let hidden_count = s.hidden.len();
             let time_text = s.time_text.clone();
             let am_pm_text = s.am_pm_text.clone();
             let date_text = s.date_text.clone();
             let mode = s.mode;
             let move_time = s.move_time;
-            let cc_lits: [f32; CC_ITEMS] = std::array::from_fn(|i| s.cc_lit[i].value);
-            let cc_dips: [f32; CC_ITEMS] = std::array::from_fn(|i| s.cc_dip[i].value);
+            let cc_lits: [f32; CC_MAX_ITEMS] = std::array::from_fn(|i| s.cc_lit[i].value);
+            let cc_dips: [f32; CC_MAX_ITEMS] = std::array::from_fn(|i| s.cc_dip[i].value);
+            let cc_subpage_t = s.cc_subpage_anim.value.clamp(0.0, 1.0);
+            let cc_sub_lits: [f32; CC_SUB_MAX_ITEMS] = std::array::from_fn(|i| s.cc_sub_lit[i].value);
+            let cc_sub_dips: [f32; CC_SUB_MAX_ITEMS] = std::array::from_fn(|i| s.cc_sub_dip[i].value);
+            let picker_kind = s.picker_kind;
+            let picker_anchor_y = s.picker_anchor_y;
+            let picker_raw = s.picker_open.value;
+            let picker_lits: [f32; PICKER_MAX_ITEMS] = std::array::from_fn(|i| s.picker_lit[i].value);
+            let picker_dips: [f32; PICKER_MAX_ITEMS] = std::array::from_fn(|i| s.picker_dip[i].value);
             let menu_label = s.menu_label.clone();
             let menu_items: Vec<MenuAction> = s.menu_items.clone();
             let menu_lits: [f32; MENU_MAX_ITEMS] = std::array::from_fn(|i| s.menu_lit[i].value);
@@ -1495,17 +2335,31 @@ impl Engine {
             let grid_tiles = map_tiles(&s.grid);
             let hidden_tiles = map_tiles(&s.hidden);
 
-            // 1. Default wallpaper poster (startup) OR Aerial crossfade veil (seamless A -> B switch).
+            // 1. Static wallpaper (or startup poster) via zero-SDF single-pass shader OR Aerial crossfade veil.
+            let fold_cc_scrim = wallpaper_opaque
+                && cc_open > 0.56
+                && home_scroll < 0.5
+                && hidden_open < 0.005
+                && menu_raw <= 0.005
+                && onb_raw <= 0.005;
+            let scrim_split_y = 370.0; // Strictly above Dock glass + shadow (390 - 18 = 372)
+            let (wp_top_dim, wp_dim_cutoff) = if fold_cc_scrim {
+                (1.0 - 0.30 * cc_open, scrim_split_y / CANVAS_H)
+            } else {
+                (1.0, 0.0)
+            };
             if wallpaper_alpha > 0.004 && overlay_open < 0.995 {
-                if let Some(wp_tex) = r.default_wallpaper.as_ref() {
-                    r.draw_texture_rect(
+                let t = r.wallpaper_blend.clamp(0.0, 1.0);
+                let ease = t * t * (3.0 - 2.0 * t);
+                if let Some(wp_tex) = r.wallpaper_curr.as_ref() {
+                    r.draw_wallpaper(
+                        r.wallpaper_prev.as_ref(),
                         wp_tex,
-                        [0.0, 0.0, CANVAS_W, CANVAS_H],
-                        0.0,
+                        ease,
                         wallpaper_alpha,
-                        0.0,
-                        [0.0, 0.0],
-                        true,
+                        wallpaper_opaque,
+                        wp_top_dim,
+                        wp_dim_cutoff,
                     );
                 }
             } else if aerial_veil > 0.004 && overlay_open < 0.995 {
@@ -1520,7 +2374,7 @@ impl Engine {
             // 3. Unified tvOS 27 Home Sheet: Liquid Glass Dock + 6-column App Grid on one canvas.
             let moving_dock = mode == Mode::MoveDock;
             let moving_grid = mode == Mode::MoveGrid;
-            let sheet_alpha = (1.0 - hidden_open * 1.4).clamp(0.0, 1.0);
+            let sheet_alpha = ((1.0 - hidden_open * 1.4) * home_vis).clamp(0.0, 1.0);
             if sheet_alpha > 0.005 && hidden_open < 0.995 {
                 let dock_y = DOCK_REST_Y - home_scroll;
                 let content_w = if dock_tiles.is_empty() {
@@ -1576,6 +2430,7 @@ impl Engine {
                     let start_x = dock_x + DOCK_PAD_X - dock_scroll;
                     let base_y = dock_y + DOCK_PAD_Y;
                     let dock_tiles_alpha = sheet_alpha * if moving_grid { 0.42 } else { 1.0 };
+                    let cc_occlude_x = if cc_open >= 0.995 { CC_X + 16.0 } else { CANVAS_W + 100.0 };
                     for pass in 0..2 {
                         for (i, t) in dock_tiles.iter().enumerate() {
                             let is_top = i == dock_idx && t.lit > 0.02;
@@ -1583,7 +2438,7 @@ impl Engine {
                                 continue;
                             }
                             let tx = start_x + i as f32 * (TILE_W + TILE_GAP_X);
-                            if tx + TILE_W < dock_x - 2.0 || tx > dock_x + dock_w + 2.0 {
+                            if tx + TILE_W < dock_x - 2.0 || tx > dock_x + dock_w + 2.0 || tx >= cc_occlude_x {
                                 continue;
                             }
                             let edge_alpha = if dock_scroll > 0.5 || content_w + DOCK_PAD_X * 2.0 > DOCK_MAX_W {
@@ -1628,6 +2483,7 @@ impl Engine {
             let pill_alpha = ((1.0 - grid_blur * 1.45)
                 * (1.0 - cc_open * 1.8)
                 * (1.0 - hidden_open * 1.8)
+                * home_vis
                 * if moving_dock { 0.0 } else { 1.0 })
             .clamp(0.0, 1.0);
             if pill_alpha > 0.005 {
@@ -1638,7 +2494,9 @@ impl Engine {
                         format!("{time_text} {am_pm_text}")
                     };
                     let tw = r.atlas.measure_width_dp(fonts, FontWeight::SemiBold, 13.5, r.scale, &pill_str, 0.0);
-                    let pw = tw + 26.0;
+                    let has_update = update_state != UPDATE_NONE;
+                    let dot_extra = if has_update { 11.0 } else { 0.0 };
+                    let pw = tw + 26.0 + dot_extra;
                     let ph = 26.0;
                     let px = CANVAS_W - 28.0 - pw;
                     let py = 20.0;
@@ -1655,6 +2513,28 @@ impl Engine {
                         sheen_alpha: 0.11,
                         heavy: false,
                     });
+                    if has_update {
+                        let dot_d = 6.0;
+                        r.draw_sdf_card(&SdfCardParams {
+                            rect: [px + 11.0, py + (ph - dot_d) * 0.5, dot_d, dot_d],
+                            radius: 3.0,
+                            margin: 4.0,
+                            tilt: [0.0, 0.0],
+                            top_color: [0.18, 0.62, 1.0, pill_alpha],
+                            bot_color: [0.04, 0.48, 1.0, pill_alpha],
+                            fill_alpha: 1.0,
+                            sheen_alpha: 0.0,
+                            rim_bright: 0.0,
+                            rim_dim: 0.0,
+                            rim_width: 0.0,
+                            rim_alpha: 0.0,
+                            shadow_alpha: 0.0,
+                            shadow_blur: 0.0,
+                            shadow_drop_y: 0.0,
+                            glow_color: [0.20, 0.62, 1.0],
+                            glow_alpha: 0.65 * pill_alpha,
+                        });
+                    }
                     let ty = py + ph * 0.5 + TextAtlas::ascent_dp(fonts, FontWeight::SemiBold, 13.5) * 0.36;
                     r.draw_text(
                         fonts,
@@ -1662,7 +2542,7 @@ impl Engine {
                         13.5,
                         1.0,
                         &pill_str,
-                        px + 13.0,
+                        px + 13.0 + dot_extra,
                         ty,
                         0.0,
                         [1.0, 1.0, 1.0, 0.96 * pill_alpha],
@@ -1760,175 +2640,515 @@ impl Engine {
                 }
             }
 
-            // 7. Right-side airier tvOS 27 Liquid Glass Control Center drawer (7 compact cards).
+            // 7. Right-side tvOS 26/27 Liquid Glass Control Center drawer (Main page + Wallpaper subpage).
+            let picker_dim = picker_raw.clamp(0.0, 1.0);
             if cc_open > 0.005 {
+                let has_update_item = cc_items.len() > 6;
+                let (cc_y, cc_h, card_h, card_gap, base_offset) = if has_update_item {
+                    (18.0, 504.0, 44.0, 6.0, 92.0)
+                } else {
+                    (CC_Y, CC_H, 48.0, 7.0, 96.0)
+                };
                 let px = CC_X + (1.0 - cc_open) * 290.0;
                 let cc_alpha = cc_open;
-                r.draw_solid_rect(
-                    [0.0, 0.0, CANVAS_W, CANVAS_H],
-                    [0.0, 0.0, 0.0, 0.30 * cc_open],
-                );
+                if fold_cc_scrim {
+                    r.draw_solid_rect(
+                        [0.0, scrim_split_y, CANVAS_W, CANVAS_H - scrim_split_y],
+                        [0.0, 0.0, 0.0, 0.30 * cc_open],
+                    );
+                } else {
+                    r.draw_solid_rect(
+                        [0.0, 0.0, CANVAS_W, CANVAS_H],
+                        [0.0, 0.0, 0.0, 0.30 * cc_open],
+                    );
+                }
                 r.draw_glass(&GlassParams {
-                    rect: [px, CC_Y, CC_W, CC_H],
+                    rect: [px, cc_y, CC_W, cc_h],
                     radius: CC_RADIUS,
                     margin: 18.0,
-                    tint: 0.40,
+                    tint: 0.40 + 0.14 * picker_dim,
                     alpha: cc_alpha,
                     rim_strength: 0.95,
                     shadow_alpha: 0.36,
-                    shadow_blur: 24.0,
-                    shadow_drop_y: 8.0,
+                    shadow_blur: 18.0,
+                    shadow_drop_y: 6.0,
                     sheen_alpha: 0.08,
                     heavy: false,
                 });
 
                 if let Some(fonts) = s.fonts.as_ref() {
-                    let right_x = px + CC_W - 22.0;
-                    let time_y = CC_Y + 18.0 + TextAtlas::ascent_dp(fonts, FontWeight::SemiBold, 38.0);
-                    let ampm_w = if am_pm_text.is_empty() {
-                        0.0
-                    } else {
-                        5.0 + r.atlas.measure_width_dp(fonts, FontWeight::Medium, 14.0, r.scale, &am_pm_text, 0.0)
-                    };
-                    let time_w = r.atlas.measure_width_dp(fonts, FontWeight::SemiBold, 38.0, r.scale, &time_text, -0.6);
-                    let time_x = right_x - ampm_w - time_w;
-                    r.draw_text(
-                        fonts,
-                        FontWeight::SemiBold,
-                        38.0,
-                        1.0,
-                        &time_text,
-                        time_x,
-                        time_y,
-                        -0.6,
-                        [1.0, 1.0, 1.0, cc_alpha],
-                        0.30,
-                        1.0,
-                    );
-                    if !am_pm_text.is_empty() {
-                        r.draw_text(
-                            fonts,
-                            FontWeight::Medium,
-                            14.0,
-                            1.0,
-                            &am_pm_text,
-                            time_x + time_w + 5.0,
-                            time_y,
-                            0.0,
-                            [1.0, 1.0, 1.0, 0.85 * cc_alpha],
-                            0.25,
-                            1.0,
-                        );
-                    }
-                    if !date_text.is_empty() {
-                        let date_str = r.atlas.ellipsize(fonts, FontWeight::Medium, 13.5, r.scale, &date_text, CC_W - 40.0);
-                        let date_w = r.atlas.measure_width_dp(fonts, FontWeight::Medium, 13.5, r.scale, &date_str, 0.0);
-                        r.draw_text(
-                            fonts,
-                            FontWeight::Medium,
-                            13.5,
-                            1.0,
-                            &date_str,
-                            right_x - date_w,
-                            time_y + 18.0,
-                            0.0,
-                            [1.0, 1.0, 1.0, 0.78 * cc_alpha],
-                            0.20,
-                            1.0,
-                        );
-                    }
-
-                    // Subtle divider line (flat solid shader, zero SDF cost).
-                    r.draw_solid_rect(
-                        [px + 20.0, CC_Y + 84.0, CC_W - 40.0, 1.0],
-                        [1.0, 1.0, 1.0, 0.14 * cc_alpha],
-                    );
-
                     let rot_sub = match aerial_interval_min {
                         15 => "Cada 15 min",
                         30 => "Cada 30 min",
                         0 => "Manual",
                         _ => "Cada 5 min",
                     };
-                    let glow_sub = match glow_mode {
-                        1 => "Brillo de color",
-                        2 => "Sin brillo",
-                        _ => "tvOS 27 Glass",
-                    };
-                    let sound_sub = if sounds_enabled { "Activados" } else { "Desactivados" };
-                    let hidden_sub = match hidden_count {
-                        0 => "Ninguna oculta".to_string(),
-                        1 => "1 app oculta".to_string(),
-                        n => format!("{n} apps ocultas"),
-                    };
-                    let default_sub = if is_default_launcher {
-                        "Activo"
+                    let source_sub = if is_static {
+                        if wallpaper_status.is_empty() { "Static Pack" } else { wallpaper_status.as_str() }
+                    } else if aerial_installed {
+                        "Aerial Views"
                     } else {
-                        "Establecer ahora"
+                        "Aerial Views · No instalada"
                     };
-                    let items: [(&str, &str); CC_ITEMS] = [
-                        ("Siguiente Aerial", "Cambiar vídeo ahora"),
-                        ("Rotación Aerial", rot_sub),
-                        ("Estilo de foco", glow_sub),
-                        ("Sonidos", sound_sub),
-                        ("Apps ocultas", &hidden_sub),
-                        ("Launcher por defecto", default_sub),
-                        ("Ajustes del TV", "Configuración de Android"),
-                    ];
-
                     let card_w = 240.0;
-                    let card_h = 44.0;
-                    let card_gap = 6.0;
-                    let base_y = CC_Y + 95.0;
-                    for (i, (title, subtitle)) in items.iter().enumerate() {
-                        let lit = cc_lits[i].clamp(0.0, 1.0);
-                        let dip = cc_dips[i];
-                        let scale = (1.0 + 0.035 * lit) * dip;
-                        let cw = card_w * scale;
-                        let ch = card_h * scale;
-                        let cx = px + (CC_W - cw) * 0.5;
-                        let cy = base_y + i as f32 * (card_h + card_gap) + (card_h - ch) * 0.5;
-                        let focused = lit >= 0.01;
 
-                        r.draw_sdf_card(&SdfCardParams {
-                            rect: [cx, cy, cw, ch],
-                            radius: 14.0 * scale,
-                            margin: if focused { 14.0 } else { 1.0 },
-                            tilt: [0.0, 0.0],
-                            top_color: [0.97, 0.98, 1.0, (0.10 + 0.82 * lit) * cc_alpha],
-                            bot_color: [
-                                0.97 - 0.06 * lit,
-                                0.98 - 0.06 * lit,
-                                1.0 - 0.05 * lit,
-                                (0.08 + 0.84 * lit) * cc_alpha,
-                            ],
-                            fill_alpha: 1.0,
-                            sheen_alpha: 0.0,
-                            rim_bright: 0.30,
-                            rim_dim: 0.14,
-                            rim_width: 0.8,
-                            rim_alpha: (1.0 - lit) * 0.65 * cc_alpha,
-                            shadow_alpha: if focused { 0.34 * lit * cc_alpha } else { 0.0 },
-                            shadow_blur: 14.0,
-                            shadow_drop_y: 5.0,
-                            glow_color: [1.0, 1.0, 1.0],
-                            glow_alpha: 0.0,
-                        });
+                    // 7a. Main Page layer (fades out cleanly before subpage fades in).
+                    let main_fade = ((0.46 - cc_subpage_t) / 0.46).clamp(0.0, 1.0);
+                    if main_fade > 0.005 {
+                        let main_dx = -22.0 * (1.0 - main_fade);
+                        let main_a = cc_alpha * main_fade;
+                        let right_x = px + CC_W - 22.0 + main_dx;
+                        let time_y = cc_y + 18.0 + TextAtlas::ascent_dp(fonts, FontWeight::SemiBold, 38.0);
+                        let ampm_w = if am_pm_text.is_empty() {
+                            0.0
+                        } else {
+                            5.0 + r.atlas.measure_width_dp(fonts, FontWeight::Medium, 14.0, r.scale, &am_pm_text, 0.0)
+                        };
+                        let time_w = r.atlas.measure_width_dp(fonts, FontWeight::SemiBold, 38.0, r.scale, &time_text, -0.6);
+                        let time_x = right_x - ampm_w - time_w;
+                        r.draw_text(
+                            fonts,
+                            FontWeight::SemiBold,
+                            38.0,
+                            1.0,
+                            &time_text,
+                            time_x,
+                            time_y,
+                            -0.6,
+                            [1.0, 1.0, 1.0, main_a],
+                            0.30,
+                            1.0,
+                        );
+                        if !am_pm_text.is_empty() {
+                            r.draw_text(
+                                fonts,
+                                FontWeight::Medium,
+                                14.0,
+                                1.0,
+                                &am_pm_text,
+                                time_x + time_w + 5.0,
+                                time_y,
+                                0.0,
+                                [1.0, 1.0, 1.0, 0.85 * main_a],
+                                0.25,
+                                1.0,
+                            );
+                        }
+                        if !date_text.is_empty() {
+                            let date_str = r.atlas.ellipsize(fonts, FontWeight::Medium, 13.5, r.scale, &date_text, CC_W - 40.0);
+                            let date_w = r.atlas.measure_width_dp(fonts, FontWeight::Medium, 13.5, r.scale, &date_str, 0.0);
+                            r.draw_text(
+                                fonts,
+                                FontWeight::Medium,
+                                13.5,
+                                1.0,
+                                &date_str,
+                                right_x - date_w,
+                                time_y + 18.0,
+                                0.0,
+                                [1.0, 1.0, 1.0, 0.78 * main_a],
+                                0.20,
+                                1.0,
+                            );
+                        }
 
-                        let title_c = [1.0 - 0.93 * lit, 1.0 - 0.93 * lit, 1.0 - 0.91 * lit, cc_alpha];
-                        let sub_c = [
-                            1.0 - 0.74 * lit,
-                            1.0 - 0.73 * lit,
-                            1.0 - 0.70 * lit,
-                            (0.66 + 0.16 * lit) * cc_alpha,
-                        ];
-                        let tx = cx + 15.0 * scale;
-                        let title_y = cy + 8.0 * scale + TextAtlas::ascent_dp(fonts, FontWeight::SemiBold, 14.5) * scale;
-                        r.draw_text(fonts, FontWeight::SemiBold, 14.5, scale, title, tx, title_y, -0.1, title_c, 0.0, 0.0);
-                        r.draw_text(fonts, FontWeight::Medium, 11.5, scale, subtitle, tx, title_y + 14.5 * scale, 0.0, sub_c, 0.0, 0.0);
+                        r.draw_solid_rect(
+                            [px + 20.0 + main_dx, cc_y + 84.0, CC_W - 40.0, 1.0],
+                            [1.0, 1.0, 1.0, 0.14 * main_a],
+                        );
+
+                        let glow_sub = match glow_mode {
+                            1 => "Brillo de color",
+                            2 => "Sin brillo",
+                            _ => "tvOS 27 Glass",
+                        };
+                        let sound_sub = if sounds_enabled { "Activados" } else { "Desactivados" };
+                        let hidden_sub = match hidden_count {
+                            0 => "Ninguna oculta".to_string(),
+                            1 => "1 app oculta".to_string(),
+                            n => format!("{n} apps ocultas"),
+                        };
+                        let default_sub = if is_default_launcher {
+                            "Activo"
+                        } else {
+                            "Establecer ahora"
+                        };
+                        let update_title = match update_state {
+                            UPDATE_DOWNLOADING => format!("Descargando v{update_version}"),
+                            UPDATE_INSTALLING => "Instalando…".to_string(),
+                            UPDATE_NEED_PERMISSION => "Autorizar instalación".to_string(),
+                            UPDATE_AVAILABLE | UPDATE_ERROR => format!("Actualizar a v{update_version}"),
+                            _ => format!("Actualizar a v{update_version}"),
+                        };
+
+                        let base_y = cc_y + base_offset;
+                        for (i, &item) in cc_items.iter().enumerate() {
+                            let (raw_title, raw_subtitle) = match item {
+                                ControlCenterItem::Update => (
+                                    update_title.as_str(),
+                                    if update_subtitle.is_empty() {
+                                        "Pulsa OK para instalar"
+                                    } else {
+                                        update_subtitle.as_str()
+                                    },
+                                ),
+                                ControlCenterItem::WallpaperMenu => ("Fondo de pantalla", source_sub),
+                                ControlCenterItem::FocusStyle => ("Estilo de foco", glow_sub),
+                                ControlCenterItem::Sounds => ("Sonidos", sound_sub),
+                                ControlCenterItem::HiddenApps => ("Apps ocultas", hidden_sub.as_str()),
+                                ControlCenterItem::DefaultLauncher => ("Launcher por defecto", default_sub),
+                                ControlCenterItem::TvSettings => ("Ajustes del TV", "Configuración de Android"),
+                            };
+
+                            let lit = cc_lits[i].clamp(0.0, 1.0);
+                            let dip = cc_dips[i];
+                            let scale = (1.0 + 0.035 * lit) * dip;
+                            let cw = card_w * scale;
+                            let ch = card_h * scale;
+                            let cx = px + main_dx + (CC_W - cw) * 0.5;
+                            let cy = base_y + i as f32 * (card_h + card_gap) + (card_h - ch) * 0.5;
+                            let focused = lit >= 0.01;
+                            let is_update = item == ControlCenterItem::Update;
+                            let is_update_err = is_update && update_state == UPDATE_ERROR;
+                            let is_nav = item == ControlCenterItem::WallpaperMenu;
+                            let show_progress = is_update && update_state == UPDATE_DOWNLOADING && update_progress > 0.01;
+
+                            let (top_color, bot_color, rim_bright, rim_dim, rim_alpha) = if is_update_err {
+                                (
+                                    [0.90 + 0.07 * lit, 0.28 + 0.70 * lit, 0.28 + 0.72 * lit, (0.28 + 0.64 * lit) * main_a],
+                                    [0.76 + 0.15 * lit, 0.18 + 0.74 * lit, 0.20 + 0.75 * lit, (0.26 + 0.66 * lit) * main_a],
+                                    0.45,
+                                    0.20,
+                                    (1.0 - lit) * 0.75 * main_a,
+                                )
+                            } else if is_update {
+                                (
+                                    [0.14 + 0.83 * lit, 0.52 + 0.46 * lit, 1.0, (0.34 + 0.58 * lit) * main_a],
+                                    [0.06 + 0.85 * lit, 0.40 + 0.52 * lit, 0.96 - 0.01 * lit, (0.30 + 0.62 * lit) * main_a],
+                                    0.48,
+                                    0.20,
+                                    (1.0 - lit) * 0.80 * main_a,
+                                )
+                            } else {
+                                (
+                                    [0.97, 0.98, 1.0, (0.10 + 0.82 * lit) * main_a],
+                                    [
+                                        0.97 - 0.06 * lit,
+                                        0.98 - 0.06 * lit,
+                                        1.0 - 0.05 * lit,
+                                        (0.08 + 0.84 * lit) * main_a,
+                                    ],
+                                    0.30,
+                                    0.14,
+                                    (1.0 - lit) * 0.65 * main_a,
+                                )
+                            };
+
+                            r.draw_sdf_card(&SdfCardParams {
+                                rect: [cx, cy, cw, ch],
+                                radius: 14.0 * scale,
+                                margin: if focused { 12.0 } else { 1.0 },
+                                tilt: [0.0, 0.0],
+                                top_color,
+                                bot_color,
+                                fill_alpha: 1.0,
+                                sheen_alpha: 0.0,
+                                rim_bright,
+                                rim_dim,
+                                rim_width: 0.8,
+                                rim_alpha,
+                                shadow_alpha: if focused { 0.42 * lit * main_a } else { 0.0 },
+                                shadow_blur: 11.0,
+                                shadow_drop_y: 4.0,
+                                glow_color: [1.0, 1.0, 1.0],
+                                glow_alpha: 0.0,
+                            });
+
+                            let title_c = [1.0 - 0.93 * lit, 1.0 - 0.93 * lit, 1.0 - 0.91 * lit, main_a];
+                            let sub_c = if is_update_err {
+                                [
+                                    1.0 - 0.18 * lit,
+                                    0.84 - 0.64 * lit,
+                                    0.84 - 0.64 * lit,
+                                    (0.86 + 0.10 * lit) * main_a,
+                                ]
+                            } else if is_update {
+                                [
+                                    0.86 - 0.82 * lit,
+                                    0.94 - 0.52 * lit,
+                                    1.0 - 0.08 * lit,
+                                    (0.88 + 0.10 * lit) * main_a,
+                                ]
+                            } else {
+                                [
+                                    1.0 - 0.74 * lit,
+                                    1.0 - 0.73 * lit,
+                                    1.0 - 0.70 * lit,
+                                    (0.66 + 0.16 * lit) * main_a,
+                                ]
+                            };
+                            let max_text_w = if is_nav { card_w - 44.0 } else { card_w - 30.0 };
+                            let title = r.atlas.ellipsize(fonts, FontWeight::SemiBold, 14.5, r.scale, raw_title, max_text_w);
+                            let subtitle = r.atlas.ellipsize(fonts, FontWeight::Medium, 11.5, r.scale, raw_subtitle, max_text_w);
+                            let tx = cx + 15.0 * scale;
+                            let pad_top = if show_progress {
+                                5.5
+                            } else if has_update_item {
+                                7.5
+                            } else {
+                                9.5
+                            };
+                            let title_y = cy + pad_top * scale + TextAtlas::ascent_dp(fonts, FontWeight::SemiBold, 14.5) * scale;
+                            r.draw_text(fonts, FontWeight::SemiBold, 14.5, scale, &title, tx, title_y, -0.1, title_c, 0.0, 0.0);
+                            r.draw_text(fonts, FontWeight::Medium, 11.5, scale, &subtitle, tx, title_y + 14.5 * scale, 0.0, sub_c, 0.0, 0.0);
+
+                            if is_nav {
+                                let chev = "›";
+                                let chev_w = r.atlas.measure_width_dp(fonts, FontWeight::SemiBold, 14.5, r.scale, chev, 0.0) * scale;
+                                let chev_x = cx + cw - 14.0 * scale - chev_w;
+                                let chev_y = cy + ch * 0.5 + TextAtlas::ascent_dp(fonts, FontWeight::SemiBold, 14.5) * 0.36 * scale;
+                                r.draw_text(
+                                    fonts,
+                                    FontWeight::SemiBold,
+                                    14.5,
+                                    scale,
+                                    chev,
+                                    chev_x,
+                                    chev_y,
+                                    0.0,
+                                    [title_c[0], title_c[1], title_c[2], 0.68 * main_a + 0.30 * lit * main_a],
+                                    0.0,
+                                    0.0,
+                                );
+                            }
+
+                            if show_progress {
+                                let bar_pad_x = 15.0 * scale;
+                                let bar_w = cw - bar_pad_x * 2.0;
+                                let bar_h = 2.5 * scale;
+                                let bar_x = cx + bar_pad_x;
+                                let bar_y = cy + ch - 6.0 * scale;
+                                let track_c = [
+                                    1.0 - 0.92 * lit,
+                                    1.0 - 0.92 * lit,
+                                    1.0 - 0.88 * lit,
+                                    0.22 * main_a,
+                                ];
+                                let fill_c = [
+                                    1.0 - 0.94 * lit,
+                                    1.0 - 0.50 * lit,
+                                    1.0,
+                                    0.95 * main_a,
+                                ];
+                                r.draw_solid_rect([bar_x, bar_y, bar_w, bar_h], track_c);
+                                r.draw_solid_rect([bar_x, bar_y, bar_w * update_progress.clamp(0.0, 1.0), bar_h], fill_c);
+                            }
+                        }
                     }
 
-                    let footer = format!("Z-Launcher · 4K Aerials · {display_hz} Hz");
+                    // 7b. Wallpaper Subpage layer (fades in after Main exits; dims when Popover is open).
+                    let sub_fade = ((cc_subpage_t - 0.44) / 0.56).clamp(0.0, 1.0);
+                    if sub_fade > 0.005 {
+                        let sub_dx = 22.0 * (1.0 - sub_fade);
+                        let sub_a = cc_alpha * sub_fade;
+                        let sub_focus_dim = 1.0 - 0.22 * picker_dim;
+                        r.draw_text(
+                            fonts,
+                            FontWeight::Medium,
+                            11.5,
+                            1.0,
+                            "‹ Atrás",
+                            px + 22.0 + sub_dx,
+                            cc_y + 26.0 + TextAtlas::ascent_dp(fonts, FontWeight::Medium, 11.5) * 0.8,
+                            0.0,
+                            [1.0, 1.0, 1.0, 0.62 * sub_a * sub_focus_dim],
+                            0.0,
+                            0.0,
+                        );
+                        r.draw_text(
+                            fonts,
+                            FontWeight::SemiBold,
+                            17.0,
+                            1.0,
+                            "Fondo de pantalla",
+                            px + 22.0 + sub_dx,
+                            cc_y + 52.0 + TextAtlas::ascent_dp(fonts, FontWeight::SemiBold, 17.0) * 0.85,
+                            -0.2,
+                            [1.0, 1.0, 1.0, sub_a * sub_focus_dim],
+                            0.18,
+                            1.0,
+                        );
+                        r.draw_solid_rect(
+                            [px + 20.0 + sub_dx, cc_y + 84.0, CC_W - 40.0, 1.0],
+                            [1.0, 1.0, 1.0, 0.14 * sub_a * sub_focus_dim],
+                        );
+
+                        let sub_card_h = 52.0;
+                        let sub_card_gap = 8.0;
+                        let sub_base_y = cc_y + 98.0;
+                        for (i, &item) in cc_sub_items.iter().enumerate() {
+                            let (raw_title, raw_sub, trailing, is_cta) = match item {
+                                WallpaperSubItem::Source => ("Fuente de fondo", source_sub, Some("⌄"), false),
+                                WallpaperSubItem::InstallAerialViews => {
+                                    ("Instalar Aerial Views", "Abrir en Google Play", Some("›"), true)
+                                }
+                                WallpaperSubItem::NextWallpaper => (
+                                    if is_static { "Siguiente fondo" } else { "Siguiente Aerial" },
+                                    if is_static { "Cambiar foto ahora" } else { "Cambiar vídeo ahora" },
+                                    None,
+                                    false,
+                                ),
+                                WallpaperSubItem::Rotation => ("Rotación automática", rot_sub, Some("⌄"), false),
+                            };
+                            let lit = cc_sub_lits[i].clamp(0.0, 1.0);
+                            let bg_focus = lit * (1.0 - 0.78 * picker_dim);
+                            let text_focus = lit * (1.0 - picker_dim);
+                            let dip = cc_sub_dips[i];
+                            let scale = (1.0 + 0.035 * bg_focus) * dip;
+                            let cw = card_w * scale;
+                            let ch = sub_card_h * scale;
+                            let cx = px + sub_dx + (CC_W - cw) * 0.5;
+                            let cy = sub_base_y + i as f32 * (sub_card_h + sub_card_gap) + (sub_card_h - ch) * 0.5;
+                            let show_shadow = text_focus > 0.01;
+
+                            let (top_color, bot_color, rim_bright, rim_dim, rim_alpha) = if is_cta {
+                                (
+                                    [
+                                        0.14 + 0.83 * bg_focus,
+                                        0.52 + 0.46 * bg_focus,
+                                        1.0,
+                                        (0.34 + 0.58 * bg_focus) * sub_a * sub_focus_dim,
+                                    ],
+                                    [
+                                        0.06 + 0.85 * bg_focus,
+                                        0.40 + 0.52 * bg_focus,
+                                        0.96 - 0.01 * bg_focus,
+                                        (0.30 + 0.62 * bg_focus) * sub_a * sub_focus_dim,
+                                    ],
+                                    0.48,
+                                    0.20,
+                                    (1.0 - bg_focus) * 0.80 * sub_a * sub_focus_dim,
+                                )
+                            } else {
+                                (
+                                    [0.97, 0.98, 1.0, (0.10 + 0.82 * bg_focus) * sub_a * sub_focus_dim],
+                                    [
+                                        0.97 - 0.06 * bg_focus,
+                                        0.98 - 0.06 * bg_focus,
+                                        1.0 - 0.05 * bg_focus,
+                                        (0.08 + 0.84 * bg_focus) * sub_a * sub_focus_dim,
+                                    ],
+                                    0.30,
+                                    0.14,
+                                    (1.0 - bg_focus) * 0.65 * sub_a * sub_focus_dim,
+                                )
+                            };
+
+                            r.draw_sdf_card(&SdfCardParams {
+                                rect: [cx, cy, cw, ch],
+                                radius: 14.0 * scale,
+                                margin: if show_shadow { 12.0 } else { 1.0 },
+                                tilt: [0.0, 0.0],
+                                top_color,
+                                bot_color,
+                                fill_alpha: 1.0,
+                                sheen_alpha: 0.0,
+                                rim_bright,
+                                rim_dim,
+                                rim_width: 0.8,
+                                rim_alpha,
+                                shadow_alpha: if show_shadow { 0.42 * text_focus * sub_a } else { 0.0 },
+                                shadow_blur: 11.0,
+                                shadow_drop_y: 4.0,
+                                glow_color: [1.0, 1.0, 1.0],
+                                glow_alpha: 0.0,
+                            });
+
+                            let title_c = [1.0 - 0.93 * text_focus, 1.0 - 0.93 * text_focus, 1.0 - 0.91 * text_focus, sub_a * sub_focus_dim];
+                            let sub_c = if is_cta {
+                                [
+                                    0.86 - 0.82 * text_focus,
+                                    0.94 - 0.52 * text_focus,
+                                    1.0 - 0.08 * text_focus,
+                                    (0.88 + 0.10 * text_focus) * sub_a * sub_focus_dim,
+                                ]
+                            } else {
+                                [
+                                    1.0 - 0.74 * text_focus,
+                                    1.0 - 0.73 * text_focus,
+                                    1.0 - 0.70 * text_focus,
+                                    (0.66 + 0.16 * text_focus) * sub_a * sub_focus_dim,
+                                ]
+                            };
+                            let max_text_w = if trailing.is_some() { card_w - 46.0 } else { card_w - 30.0 };
+                            let title = r.atlas.ellipsize(fonts, FontWeight::SemiBold, 14.5, r.scale, raw_title, max_text_w);
+                            let subtitle = r.atlas.ellipsize(fonts, FontWeight::Medium, 11.5, r.scale, raw_sub, max_text_w);
+                            let tx = cx + 15.0 * scale;
+                            let title_y = cy + 10.5 * scale + TextAtlas::ascent_dp(fonts, FontWeight::SemiBold, 14.5) * scale;
+                            r.draw_text(fonts, FontWeight::SemiBold, 14.5, scale, &title, tx, title_y, -0.1, title_c, 0.0, 0.0);
+                            r.draw_text(fonts, FontWeight::Medium, 11.5, scale, &subtitle, tx, title_y + 15.0 * scale, 0.0, sub_c, 0.0, 0.0);
+
+                            if let Some(chev) = trailing {
+                                let chev_w = r.atlas.measure_width_dp(fonts, FontWeight::SemiBold, 14.5, r.scale, chev, 0.0) * scale;
+                                let chev_x = cx + cw - 14.0 * scale - chev_w;
+                                let ascent_mult = if chev == "⌄" { 0.22 } else { 0.36 };
+                                let chev_y = cy + ch * 0.5 + TextAtlas::ascent_dp(fonts, FontWeight::SemiBold, 14.5) * ascent_mult * scale;
+                                r.draw_text(
+                                    fonts,
+                                    FontWeight::SemiBold,
+                                    14.5,
+                                    scale,
+                                    chev,
+                                    chev_x,
+                                    chev_y,
+                                    0.0,
+                                    [title_c[0], title_c[1], title_c[2], (0.68 + 0.30 * text_focus) * sub_a * sub_focus_dim],
+                                    0.0,
+                                    0.0,
+                                );
+                            }
+                        }
+
+                        if !is_static && !aerial_installed {
+                            let note_y = sub_base_y
+                                + cc_sub_items.len() as f32 * (sub_card_h + sub_card_gap)
+                                + 10.0
+                                + TextAtlas::ascent_dp(fonts, FontWeight::Medium, 11.5);
+                            let note_c = [1.0, 1.0, 1.0, 0.56 * sub_a * sub_focus_dim];
+                            let line1 = r.atlas.ellipsize(
+                                fonts,
+                                FontWeight::Medium,
+                                11.5,
+                                r.scale,
+                                "Requiere la app Aerial Views para",
+                                CC_W - 48.0,
+                            );
+                            let line2 = r.atlas.ellipsize(
+                                fonts,
+                                FontWeight::Medium,
+                                11.5,
+                                r.scale,
+                                "mostrar vídeos 4K en el fondo.",
+                                CC_W - 48.0,
+                            );
+                            r.draw_text(fonts, FontWeight::Medium, 11.5, 1.0, &line1, px + 24.0 + sub_dx, note_y, 0.0, note_c, 0.0, 0.0);
+                            r.draw_text(fonts, FontWeight::Medium, 11.5, 1.0, &line2, px + 24.0 + sub_dx, note_y + 15.0, 0.0, note_c, 0.0, 0.0);
+                        }
+                    }
+
+                    let mode_label = if is_static {
+                        "Static Pack"
+                    } else if aerial_installed {
+                        "4K Aerials"
+                    } else {
+                        "Aerial Views"
+                    };
+                    let footer_raw = if app_version.is_empty() {
+                        format!("Z-Launcher · {mode_label} · {display_hz} Hz")
+                    } else {
+                        format!("v{app_version} · {mode_label} · {display_hz} Hz")
+                    };
+                    let footer = r.atlas.ellipsize(fonts, FontWeight::Medium, 11.5, r.scale, &footer_raw, CC_W - 32.0);
                     let fw = r.atlas.measure_width_dp(fonts, FontWeight::Medium, 11.5, r.scale, &footer, 0.2);
                     r.draw_text(
                         fonts,
@@ -1937,12 +3157,175 @@ impl Engine {
                         1.0,
                         &footer,
                         px + (CC_W - fw) * 0.5,
-                        CC_Y + CC_H - 16.0,
+                        cc_y + cc_h - 15.0,
                         0.2,
                         [1.0, 1.0, 1.0, 0.45 * cc_alpha],
                         0.0,
                         0.0,
                     );
+                }
+            }
+
+            // 7c. tvOS 26 Floating Liquid Glass Dropdown Popover (attached to left of Control Center).
+            if picker_raw > 0.005 {
+                let p_alpha = picker_raw.clamp(0.0, 1.0);
+                let p_scale = (0.88 + 0.12 * picker_raw).max(0.5);
+
+                let is_source = picker_kind == PickerKind::WallpaperSource;
+                let (count, row_h, row_gap): (usize, f32, f32) = if is_source {
+                    (2, 52.0, 6.0)
+                } else {
+                    (4, 38.0, 4.0)
+                };
+                let header_h = 36.0;
+                let pad_bot = 12.0;
+                let pop_h = header_h + count as f32 * row_h + (count - 1) as f32 * row_gap + pad_bot;
+                let pw = POP_W * p_scale;
+                let ph = pop_h * p_scale;
+                let pop_x = (CC_X - 14.0) - pw + (1.0 - picker_raw) * 24.0;
+                let max_pop_y = if home_scroll < 1.0 {
+                    (DOCK_REST_Y - pop_h - 14.0).max(24.0)
+                } else {
+                    CANVAS_H - pop_h - 24.0
+                };
+                let base_pop_y = (picker_anchor_y - 10.0).clamp(24.0, max_pop_y);
+                let pop_y = base_pop_y + (pop_h - ph) * 0.5;
+
+                r.draw_glass(&GlassParams {
+                    rect: [pop_x, pop_y, pw, ph],
+                    radius: 22.0 * p_scale,
+                    margin: 16.0 * p_scale,
+                    tint: 0.46,
+                    alpha: p_alpha,
+                    rim_strength: 1.05,
+                    shadow_alpha: 0.42,
+                    shadow_blur: 18.0 * p_scale,
+                    shadow_drop_y: 7.0 * p_scale,
+                    sheen_alpha: 0.10,
+                    heavy: false,
+                });
+
+                if let Some(fonts) = s.fonts.as_ref() {
+                    let hdr = if is_source { "Fuente de fondo" } else { "Rotación automática" };
+                    r.draw_text(
+                        fonts,
+                        FontWeight::Medium,
+                        11.5,
+                        p_scale,
+                        hdr,
+                        pop_x + 16.0 * p_scale,
+                        pop_y + (14.0 + TextAtlas::ascent_dp(fonts, FontWeight::Medium, 11.5) * 0.85) * p_scale,
+                        0.0,
+                        [1.0, 1.0, 1.0, 0.62 * p_alpha],
+                        0.0,
+                        0.0,
+                    );
+                    r.draw_solid_rect(
+                        [pop_x + 16.0 * p_scale, pop_y + 32.0 * p_scale, (POP_W - 32.0) * p_scale, 1.0],
+                        [1.0, 1.0, 1.0, 0.14 * p_alpha],
+                    );
+
+                    let static_desc = if static_pack_count > 1 {
+                        format!("{static_pack_count} fotos 4K listas offline")
+                    } else {
+                        "Descargar 8 fotos 4K (13 MB)".to_string()
+                    };
+                    let item_w = POP_W - 24.0;
+                    for i in 0..count {
+                        let (raw_title, raw_sub, is_selected): (&str, Option<&str>, bool) = if is_source {
+                            if i == 0 {
+                                (
+                                    "Aerial Views",
+                                    Some(if aerial_installed {
+                                        "Vídeos 4K en movimiento"
+                                    } else {
+                                        "No instalada · Requiere app"
+                                    }),
+                                    !is_static,
+                                )
+                            } else {
+                                ("Static Pack", Some(static_desc.as_str()), is_static)
+                            }
+                        } else {
+                            match i {
+                                0 => ("Cada 5 min", None, aerial_interval_min == 5),
+                                1 => ("Cada 15 min", None, aerial_interval_min == 15),
+                                2 => ("Cada 30 min", None, aerial_interval_min == 30),
+                                _ => ("Manual", None, aerial_interval_min == 0),
+                            }
+                        };
+
+                        let lit = picker_lits[i].clamp(0.0, 1.0);
+                        let dip = picker_dips[i];
+                        let total_scale = (1.0 + 0.03 * lit) * dip * p_scale;
+                        let cw = item_w * total_scale;
+                        let ch = row_h * total_scale;
+                        let cx = pop_x + (pw - cw) * 0.5;
+                        let row_y = pop_y + (header_h + i as f32 * (row_h + row_gap)) * p_scale;
+                        let cy = row_y + (row_h * p_scale - ch) * 0.5;
+                        let focused = lit >= 0.01;
+
+                        if focused {
+                            r.draw_sdf_card(&SdfCardParams {
+                                rect: [cx, cy, cw, ch],
+                                radius: 13.0 * total_scale,
+                                margin: 12.0 * p_scale,
+                                tilt: [0.0, 0.0],
+                                top_color: [0.97, 0.98, 1.0, 0.92 * lit * p_alpha],
+                                bot_color: [0.91, 0.92, 0.95, 0.92 * lit * p_alpha],
+                                fill_alpha: 1.0,
+                                sheen_alpha: 0.0,
+                                rim_bright: 0.0,
+                                rim_dim: 0.0,
+                                rim_width: 0.0,
+                                rim_alpha: 0.0,
+                                shadow_alpha: 0.38 * lit * p_alpha,
+                                shadow_blur: 11.0 * p_scale,
+                                shadow_drop_y: 4.0 * p_scale,
+                                glow_color: [1.0, 1.0, 1.0],
+                                glow_alpha: 0.0,
+                            });
+                        }
+
+                        let title_c = [1.0 - 0.93 * lit, 1.0 - 0.93 * lit, 1.0 - 0.91 * lit, p_alpha];
+                        let tx = cx + 14.0 * total_scale;
+                        let text_max_w = item_w - if is_selected { 44.0 } else { 28.0 };
+                        let title = r.atlas.ellipsize(fonts, FontWeight::SemiBold, 14.5, r.scale, raw_title, text_max_w);
+                        if let Some(sub) = raw_sub {
+                            let sub_c = [
+                                1.0 - 0.74 * lit,
+                                1.0 - 0.73 * lit,
+                                1.0 - 0.70 * lit,
+                                (0.68 + 0.14 * lit) * p_alpha,
+                            ];
+                            let sub_str = r.atlas.ellipsize(fonts, FontWeight::Medium, 11.5, r.scale, sub, text_max_w);
+                            let ty = cy + 10.5 * total_scale + TextAtlas::ascent_dp(fonts, FontWeight::SemiBold, 14.5) * total_scale;
+                            r.draw_text(fonts, FontWeight::SemiBold, 14.5, total_scale, &title, tx, ty, -0.1, title_c, 0.0, 0.0);
+                            r.draw_text(fonts, FontWeight::Medium, 11.5, total_scale, &sub_str, tx, ty + 14.5 * total_scale, 0.0, sub_c, 0.0, 0.0);
+                        } else {
+                            let ty = cy + ch * 0.5 + TextAtlas::ascent_dp(fonts, FontWeight::SemiBold, 14.5) * 0.36 * total_scale;
+                            r.draw_text(fonts, FontWeight::SemiBold, 14.5, total_scale, &title, tx, ty, -0.1, title_c, 0.0, 0.0);
+                        }
+
+                        if is_selected {
+                            let check = "✓";
+                            let check_w = r.atlas.measure_width_dp(fonts, FontWeight::SemiBold, 14.5, r.scale, check, 0.0) * total_scale;
+                            let check_x = cx + cw - 14.0 * total_scale - check_w;
+                            let check_y = cy + ch * 0.5 + TextAtlas::ascent_dp(fonts, FontWeight::SemiBold, 14.5) * 0.36 * total_scale;
+                            r.draw_text(fonts, FontWeight::SemiBold, 14.5, total_scale, check, check_x, check_y, 0.0, title_c, 0.0, 0.0);
+                        }
+
+                        if i + 1 < count {
+                            let div_vis = 1.0 - picker_lits[i].max(picker_lits[i + 1]).clamp(0.0, 1.0);
+                            if div_vis > 0.02 {
+                                let div_y = row_y + (row_h + row_gap * 0.5) * p_scale;
+                                r.draw_solid_rect(
+                                    [pop_x + 22.0 * p_scale, div_y, (POP_W - 44.0) * p_scale, 1.0],
+                                    [1.0, 1.0, 1.0, 0.09 * p_alpha * div_vis],
+                                );
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1969,7 +3352,7 @@ impl Engine {
                 r.draw_glass(&GlassParams {
                     rect: [mx, my, mw, smh],
                     radius: 26.0 * m_scale,
-                    margin: 18.0 * m_scale,
+                    margin: 28.0 * m_scale,
                     tint: 0.50,
                     alpha: m_alpha,
                     rim_strength: 1.0,
@@ -2028,7 +3411,7 @@ impl Engine {
                         r.draw_sdf_card(&SdfCardParams {
                             rect: [cx, cy, cw, ch],
                             radius: 13.0 * total_scale,
-                            margin: if focused { 14.0 * m_scale } else { 1.0 },
+                            margin: if focused { 20.0 * m_scale } else { 1.0 },
                             tilt: [0.0, 0.0],
                             top_color: top_c,
                             bot_color: bot_c,
@@ -2038,8 +3421,8 @@ impl Engine {
                             rim_dim: 0.12,
                             rim_width: 0.8,
                             rim_alpha: (1.0 - lit) * 0.60 * m_alpha,
-                            shadow_alpha: if focused { 0.34 * lit * m_alpha } else { 0.0 },
-                            shadow_blur: 14.0 * m_scale,
+                            shadow_alpha: if focused { 0.48 * lit * m_alpha } else { 0.0 },
+                            shadow_blur: 16.0 * m_scale,
                             shadow_drop_y: 5.0 * m_scale,
                             glow_color: [1.0, 1.0, 1.0],
                             glow_alpha: 0.0,
@@ -2059,16 +3442,30 @@ impl Engine {
                 }
             }
 
+            // 8. First-launch Onboarding Liquid Glass modal.
+            if onb_raw > 0.005 {
+                draw_onboarding(r, s.fonts.as_ref(), &onb_draw);
+            }
+
             let tex_count = r.tile_textures.len();
             let has_bg = r.has_backdrop;
+            let glitch_drops = s.backdrop_glitch_drops;
             drop(s);
 
             let cpu_ms = cpu_start.elapsed().as_secs_f32() * 1000.0;
-            self.record_telemetry(now_ns, dt * 1000.0, cpu_ms, tex_count, has_bg);
+            self.record_telemetry(now_ns, dt * 1000.0, cpu_ms, tex_count, has_bg, glitch_drops);
         }
     }
 
-    fn record_telemetry(&self, now_ns: u64, frame_ms: f32, cpu_ms: f32, tex_count: usize, has_bg: bool) {
+    fn record_telemetry(
+        &self,
+        now_ns: u64,
+        frame_ms: f32,
+        cpu_ms: f32,
+        tex_count: usize,
+        has_bg: bool,
+        glitch_drops: u32,
+    ) {
         let mut tel = self.telemetry.lock().unwrap();
         if tel.window_start_ns == 0 {
             tel.window_start_ns = now_ns;
@@ -2087,7 +3484,7 @@ impl Engine {
                 let p95 = sorted[(n * 95 / 100).min(n - 1)];
                 let fps = 1000.0 / avg.max(0.01);
                 info!(
-                    "PERF frames={n} fps={fps:.1} avg={avg:.2}ms p95={p95:.2}ms cpu={avg_cpu:.2}ms tile_tex={tex_count} blur_ready={has_bg}"
+                    "PERF frames={n} fps={fps:.1} avg={avg:.2}ms p95={p95:.2}ms cpu={avg_cpu:.2}ms tile_tex={tex_count} blur_ready={has_bg} glitches_filtered={glitch_drops}"
                 );
             }
             tel.frame_times_ms.clear();
@@ -2229,29 +3626,30 @@ unsafe fn draw_app_tile(
     let sy = y + (h - sh) * 0.5;
     let radius = TILE_CORNER * scale;
 
-    let (glow_color, glow_alpha, shadow_alpha, shadow_blur, shadow_drop_y) = if !focused {
-        ([1.0, 1.0, 1.0], 0.0, 0.26 * alpha, 10.0, 3.0)
+    let (glow_color, glow_alpha, shadow_alpha, shadow_blur, shadow_drop_y, margin) = if !focused {
+        ([1.0, 1.0, 1.0], 0.0, 0.38 * alpha, 10.0, 3.0, 12.0)
     } else {
         match glow_mode {
-            1 => (accent, 0.85 * lit * alpha, (0.26 + 0.30 * lit) * alpha, 10.0 + 16.0 * lit, 3.0 + 9.0 * lit),
-            2 => ([1.0, 1.0, 1.0], 0.0, (0.20 + 0.16 * lit) * alpha, 10.0 + 8.0 * lit, 3.0 + 4.0 * lit),
-            _ => ([1.0, 1.0, 1.0], 0.0, (0.26 + 0.32 * lit) * alpha, 10.0 + 16.0 * lit, 3.0 + 10.0 * lit),
+            1 => (accent, 0.85 * lit * alpha, (0.38 + 0.12 * lit) * alpha, 10.0 + 20.0 * lit, 3.0 + 7.0 * lit, 12.0 + 26.0 * lit),
+            2 => ([1.0, 1.0, 1.0], 0.0, (0.30 + 0.10 * lit) * alpha, 10.0 + 8.0 * lit, 3.0 + 2.0 * lit, 12.0 + 12.0 * lit),
+            _ => ([1.0, 1.0, 1.0], 0.0, (0.38 + 0.14 * lit) * alpha, 10.0 + 22.0 * lit, 3.0 + 7.0 * lit, 12.0 + 26.0 * lit),
         }
     };
+    let glass_specular = if focused && glow_mode != 2 { lit } else { 0.0 };
 
     r.draw_sdf_card(&SdfCardParams {
         rect: [sx, sy, sw, sh],
         radius,
-        margin: if focused { 24.0 } else { 8.0 },
+        margin,
         tilt,
         top_color: [0.34, 0.34, 0.38, 0.44 * alpha],
         bot_color: [0.22, 0.22, 0.26, 0.44 * alpha],
         fill_alpha: 1.0,
-        sheen_alpha: if focused { 0.10 * lit * alpha } else { 0.0 },
+        sheen_alpha: 0.10 * glass_specular * alpha,
         rim_bright: 0.52,
         rim_dim: 0.16,
         rim_width: 1.0,
-        rim_alpha: if focused { lit * alpha } else { 0.0 },
+        rim_alpha: glass_specular * alpha,
         shadow_alpha,
         shadow_blur,
         shadow_drop_y,
@@ -2261,7 +3659,7 @@ unsafe fn draw_app_tile(
 
     if let Some(tex) = r.tile_textures.get(pkg) {
         if fill {
-            r.draw_texture_rect(tex, [sx, sy, sw, sh], radius, alpha, lit, tilt, true);
+            r.draw_texture_rect(tex, [sx, sy, sw, sh], radius, alpha, glass_specular, tilt, true);
         } else {
             let max_w = sw * (1.0 - 2.0 * ART_PAD_X);
             let max_h = sh * (1.0 - 2.0 * ART_PAD_Y);
@@ -2276,7 +3674,7 @@ unsafe fn draw_app_tile(
                 [sx + (sw - iw) * 0.5, sy + (sh - ih) * 0.5, iw, ih],
                 0.0,
                 alpha,
-                lit,
+                glass_specular,
                 tilt,
                 false,
             );

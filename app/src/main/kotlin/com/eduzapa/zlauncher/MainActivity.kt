@@ -5,7 +5,6 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.graphics.BitmapFactory
 import android.graphics.PixelFormat
 import android.opengl.GLSurfaceView
 import android.os.Build
@@ -16,6 +15,7 @@ import android.util.Log
 import android.view.KeyEvent
 import android.view.Surface
 import android.view.SurfaceView
+import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import kotlinx.coroutines.CoroutineScope
@@ -44,10 +44,17 @@ class MainActivity : Activity() {
     private lateinit var appCatalog: AppCatalog
     private lateinit var sounds: SoundEngine
     private lateinit var aerialController: AerialVideoController
+    private lateinit var staticController: StaticWallpaperController
+    private lateinit var updateManager: UpdateManager
 
     private var glowMode: Int = 0
     private var soundsEnabled: Boolean = true
     private var aerialIntervalMin: Int = 5
+    private var wallpaperSource: Int = StatePrefs.WALLPAPER_AERIAL
+    private var aerialInstalled: Boolean = false
+    private var staticPackCount: Int = 1
+    private var activityStarted: Boolean = false
+    private var activityResumed: Boolean = false
 
     private var clockJob: Job? = null
     private var appLoadJob: Job? = null
@@ -60,7 +67,11 @@ class MainActivity : Activity() {
 
     private val packageReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            intent.data?.schemeSpecificPart?.let(appCatalog::forget)
+            val pkg = intent.data?.schemeSpecificPart
+            pkg?.let(appCatalog::forget)
+            if (pkg == null || pkg == AerialVideoController.PACKAGE_NAME) {
+                refreshAerialInstalled(syncPlayback = true)
+            }
             refreshApps()
         }
     }
@@ -72,16 +83,16 @@ class MainActivity : Activity() {
         glowMode = prefs.loadGlowMode()
         soundsEnabled = prefs.loadSoundsEnabled()
         aerialIntervalMin = prefs.loadAerialIntervalMin()
+        wallpaperSource = prefs.loadWallpaperSource()
 
         appCatalog = AppCatalog(applicationContext, prefs)
+        aerialInstalled = appCatalog.isAerialViewsInstalled()
         sounds = SoundEngine(applicationContext).apply {
             enabled = soundsEnabled
         }
         nativeHandle = NativeBridge.nativeCreate()
         NativeBridge.nativeSetPrefs(nativeHandle, glowMode, soundsEnabled, aerialIntervalMin)
-
-        loadStaticAssetsIntoEngine()
-        pushClockText()
+        NativeBridge.nativeSetAerialInstalled(nativeHandle, aerialInstalled)
 
         val root = FrameLayout(this)
         val matchParent = FrameLayout.LayoutParams(
@@ -89,8 +100,40 @@ class MainActivity : Activity() {
             ViewGroup.LayoutParams.MATCH_PARENT,
         )
 
-        videoSurfaceView = SurfaceView(this)
+        videoSurfaceView = SurfaceView(this).apply {
+            visibility = if (wallpaperSource == StatePrefs.WALLPAPER_STATIC || !aerialInstalled) View.GONE else View.VISIBLE
+        }
         root.addView(videoSurfaceView, matchParent)
+
+        staticController = StaticWallpaperController(
+            context = this,
+            prefs = prefs,
+            scope = scope,
+            onSubmitWallpaper = { rgba, w, h, crossfade ->
+                if (nativeHandle != 0L) {
+                    NativeBridge.nativeSubmitStaticWallpaper(nativeHandle, rgba, w, h, crossfade)
+                }
+            },
+            onStatusChanged = { status, packCount ->
+                staticPackCount = packCount
+                if (nativeHandle != 0L && wallpaperSource == StatePrefs.WALLPAPER_STATIC) {
+                    NativeBridge.nativeSetWallpaperMode(nativeHandle, wallpaperSource, status, staticPackCount)
+                }
+            },
+        ).apply {
+            setRotationIntervalMin(aerialIntervalMin)
+        }
+        staticPackCount = staticController.getCachedPackCount()
+        NativeBridge.nativeSetWallpaperMode(
+            nativeHandle,
+            wallpaperSource,
+            initialWallpaperStatus(),
+            staticPackCount,
+        )
+        NativeBridge.nativeSetOnboardingActive(nativeHandle, !prefs.isOnboardingCompleted())
+
+        loadStaticAssetsIntoEngine()
+        pushClockText()
 
         glSurfaceView = GLSurfaceView(this).apply {
             setEGLContextClientVersion(3)
@@ -105,6 +148,7 @@ class MainActivity : Activity() {
                 }
 
                 override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
+                    staticController.setSurfaceSize(width, height)
                     NativeBridge.nativeSurfaceChanged(nativeHandle, width, height)
                     runOnUiThread { applySurfaceFrameRate() }
                 }
@@ -124,10 +168,14 @@ class MainActivity : Activity() {
             surfaceView = videoSurfaceView,
             scope = scope,
             onRenderingChanged = { rendering ->
-                NativeBridge.nativeSetVideoRendering(nativeHandle, rendering)
+                if (nativeHandle != 0L && wallpaperSource == StatePrefs.WALLPAPER_AERIAL) {
+                    NativeBridge.nativeSetVideoRendering(nativeHandle, rendering)
+                }
             },
             onBackdropFrame = { buf, w, h ->
-                NativeBridge.nativeSubmitBackdropFrame(nativeHandle, buf, w, h)
+                if (nativeHandle != 0L && wallpaperSource == StatePrefs.WALLPAPER_AERIAL) {
+                    NativeBridge.nativeSubmitBackdropFrame(nativeHandle, buf, w, h)
+                }
             },
         ).apply {
             setRotationIntervalMin(aerialIntervalMin)
@@ -135,33 +183,102 @@ class MainActivity : Activity() {
 
         registerPackageReceiver()
         refreshApps()
+
+        updateManager = UpdateManager(
+            activity = this,
+            scope = scope,
+            onStateChanged = { state, version, subtitle, progress ->
+                if (nativeHandle != 0L) {
+                    NativeBridge.nativeSetUpdateStatus(nativeHandle, state, version, subtitle, progress)
+                }
+            },
+        )
+        NativeBridge.nativeSetAppVersion(nativeHandle, updateManager.currentVersionName)
+        updateManager.start()
     }
+
+    private fun initialWallpaperStatus(): String =
+        if (wallpaperSource == StatePrefs.WALLPAPER_STATIC) {
+            if (staticPackCount > 1) "Static Pack · $staticPackCount fotos" else "Static Pack"
+        } else {
+            "Aerial Views"
+        }
 
     private fun loadStaticAssetsIntoEngine() {
         val med = assets.open("fonts/inter_medium.ttf").use { it.readBytes() }
         val semi = assets.open("fonts/inter_semibold.ttf").use { it.readBytes() }
         NativeBridge.nativeSetFonts(nativeHandle, med, semi)
-        uploadDefaultWallpaperAsync()
+        if (wallpaperSource == StatePrefs.WALLPAPER_AERIAL) {
+            staticController.uploadBuiltInFallback()
+        }
     }
 
-    private fun uploadDefaultWallpaperAsync() {
-        scope.launch(Dispatchers.IO) {
-            runCatching {
-                val opts = BitmapFactory.Options().apply { inSampleSize = 4 }
-                val bmp = BitmapFactory.decodeResource(resources, R.raw.default_wallpaper, opts) ?: return@runCatching
-                val rgba = AppCatalog.bitmapToRgba(bmp)
-                val w = bmp.width
-                val h = bmp.height
-                bmp.recycle()
-                NativeBridge.nativeSubmitDefaultWallpaper(nativeHandle, rgba, w, h)
-            }.onFailure {
-                Log.w(TAG, "Failed to decode default wallpaper", it)
+    private fun refreshAerialInstalled(syncPlayback: Boolean = true) {
+        val installed = appCatalog.isAerialViewsInstalled()
+        val changed = installed != aerialInstalled
+        aerialInstalled = installed
+        if (nativeHandle != 0L) {
+            NativeBridge.nativeSetAerialInstalled(nativeHandle, installed)
+        }
+        if (changed && !installed && ::aerialController.isInitialized) {
+            aerialController.clearCache()
+        }
+        if (syncPlayback && changed && wallpaperSource == StatePrefs.WALLPAPER_AERIAL && ::aerialController.isInitialized) {
+            if (installed) {
+                if (activityStarted) {
+                    videoSurfaceView.visibility = View.VISIBLE
+                    aerialController.setGridCovering(!NativeBridge.nativeIsVideoActive(nativeHandle))
+                    aerialController.onStart()
+                    if (activityResumed) {
+                        aerialController.onResume()
+                    }
+                }
+            } else {
+                aerialController.onStop()
+                videoSurfaceView.visibility = View.GONE
+                staticController.uploadBuiltInFallback()
+            }
+        }
+    }
+
+    private fun setWallpaperSource(targetSource: Int) {
+        val clean = if (targetSource == StatePrefs.WALLPAPER_STATIC) {
+            StatePrefs.WALLPAPER_STATIC
+        } else {
+            StatePrefs.WALLPAPER_AERIAL
+        }
+        if (clean == wallpaperSource) return
+        wallpaperSource = clean
+        prefs.saveWallpaperSource(wallpaperSource)
+        if (wallpaperSource == StatePrefs.WALLPAPER_STATIC) {
+            NativeBridge.nativeSetWallpaperMode(nativeHandle, wallpaperSource, initialWallpaperStatus(), staticPackCount)
+            aerialController.onStop()
+            videoSurfaceView.visibility = View.GONE
+            staticController.activate()
+            if (activityResumed) {
+                staticController.onResume()
+            }
+        } else {
+            staticController.deactivate()
+            refreshAerialInstalled(syncPlayback = false)
+            NativeBridge.nativeSetWallpaperMode(nativeHandle, wallpaperSource, "Aerial Views", staticPackCount)
+            if (aerialInstalled) {
+                videoSurfaceView.visibility = View.VISIBLE
+                aerialController.setGridCovering(!NativeBridge.nativeIsVideoActive(nativeHandle))
+                aerialController.onStart()
+                if (activityResumed) {
+                    aerialController.onResume()
+                }
+            } else {
+                aerialController.onStop()
+                videoSurfaceView.visibility = View.GONE
+                staticController.uploadBuiltInFallback()
             }
         }
     }
 
     private fun reuploadCachedAssets() {
-        uploadDefaultWallpaperAsync()
+        staticController.reuploadCurrent()
         scope.launch {
             val apps = latestApps
             if (apps.isNotEmpty()) {
@@ -293,7 +410,12 @@ class MainActivity : Activity() {
     private fun pushDeviceStatus() {
         val hz = applyMaxRefreshRate()
         if (nativeHandle != 0L) {
-            NativeBridge.nativeSetDeviceStatus(nativeHandle, appCatalog.isDefaultLauncher(), hz)
+            NativeBridge.nativeSetDeviceStatus(
+                nativeHandle,
+                appCatalog.isDefaultLauncher(),
+                appCatalog.usesAccessibilityHomeOverride(),
+                hz,
+            )
         }
     }
 
@@ -334,15 +456,32 @@ class MainActivity : Activity() {
 
     override fun onStart() {
         super.onStart()
-        aerialController.onStart()
+        activityStarted = true
+        refreshAerialInstalled(syncPlayback = false)
+        if (wallpaperSource == StatePrefs.WALLPAPER_STATIC) {
+            staticController.activate()
+        } else if (aerialInstalled) {
+            videoSurfaceView.visibility = View.VISIBLE
+            aerialController.onStart()
+        } else {
+            aerialController.onStop()
+            videoSurfaceView.visibility = View.GONE
+        }
     }
 
     override fun onResume() {
         super.onResume()
+        activityResumed = true
         glSurfaceView.onResume()
         pushDeviceStatus()
-        aerialController.setGridCovering(!NativeBridge.nativeIsVideoActive(nativeHandle))
-        aerialController.onResume()
+        refreshAerialInstalled(syncPlayback = true)
+        updateManager.onResume()
+        if (wallpaperSource == StatePrefs.WALLPAPER_STATIC) {
+            staticController.onResume()
+        } else if (aerialInstalled) {
+            aerialController.setGridCovering(!NativeBridge.nativeIsVideoActive(nativeHandle))
+            aerialController.onResume()
+        }
         clockJob?.cancel()
         clockJob = scope.launch {
             while (isActive) {
@@ -354,14 +493,18 @@ class MainActivity : Activity() {
     }
 
     override fun onPause() {
+        activityResumed = false
         clockJob?.cancel()
         clockJob = null
+        staticController.onPause()
         aerialController.onPause()
         glSurfaceView.onPause()
         super.onPause()
     }
 
     override fun onStop() {
+        activityStarted = false
+        staticController.deactivate()
         aerialController.onStop()
         super.onStop()
     }
@@ -369,7 +512,9 @@ class MainActivity : Activity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         NativeBridge.nativeOnHomePressed(nativeHandle)
-        aerialController.setGridCovering(!NativeBridge.nativeIsVideoActive(nativeHandle))
+        if (wallpaperSource == StatePrefs.WALLPAPER_AERIAL && aerialInstalled) {
+            aerialController.setGridCovering(!NativeBridge.nativeIsVideoActive(nativeHandle))
+        }
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
@@ -382,70 +527,111 @@ class MainActivity : Activity() {
             event.repeatCount,
             isLongPress,
         )
-        if (nativeHandle != 0L) {
+        if (nativeHandle != 0L && wallpaperSource == StatePrefs.WALLPAPER_AERIAL && aerialInstalled) {
             aerialController.setGridCovering(!NativeBridge.nativeIsVideoActive(nativeHandle))
+        }
+        val pan = if (code != NativeBridge.KEY_UNHANDLED && code != NativeBridge.KEY_HANDLED) {
+            NativeBridge.nativeGetFocusPan(nativeHandle)
+        } else {
+            0f
         }
         when (code) {
             NativeBridge.KEY_UNHANDLED -> return super.dispatchKeyEvent(event)
             NativeBridge.KEY_HANDLED -> return true
             NativeBridge.KEY_TICK -> {
-                sounds.tick()
+                sounds.tick(pan)
+                return true
+            }
+            NativeBridge.KEY_TICK_SMALL -> {
+                sounds.tickSmall(pan)
+                return true
+            }
+            NativeBridge.KEY_PUSH -> {
+                sounds.push(pan)
+                return true
+            }
+            NativeBridge.KEY_BUMP -> {
+                sounds.bump(pan)
                 return true
             }
             NativeBridge.KEY_CLICK -> {
-                sounds.click()
+                sounds.click(pan)
                 return true
             }
             NativeBridge.KEY_BACK -> {
-                sounds.back()
+                sounds.back(pan)
                 return true
             }
             NativeBridge.KEY_OPEN_APP -> {
-                sounds.open()
+                sounds.open(pan)
                 NativeBridge.nativeTakePendingLaunch(nativeHandle)?.let(appCatalog::launch)
                 return true
             }
             NativeBridge.KEY_OPEN_SETTINGS -> {
-                sounds.click()
+                sounds.click(pan)
                 appCatalog.openAndroidSettings()
                 return true
             }
             NativeBridge.KEY_DEFAULT_LAUNCHER -> {
-                sounds.click()
+                sounds.click(pan)
                 roleRequestStartMs = SystemClock.elapsedRealtime()
                 appCatalog.openDefaultLauncherSettings(this, REQ_ROLE_HOME)
                 return true
             }
+            NativeBridge.KEY_INSTALL_UPDATE -> {
+                sounds.click(pan)
+                updateManager.onUpdateActionPressed()
+                return true
+            }
+            NativeBridge.KEY_SELECT_WALLPAPER_AERIAL -> {
+                sounds.click(pan)
+                setWallpaperSource(StatePrefs.WALLPAPER_AERIAL)
+                return true
+            }
+            NativeBridge.KEY_SELECT_WALLPAPER_STATIC -> {
+                sounds.click(pan)
+                setWallpaperSource(StatePrefs.WALLPAPER_STATIC)
+                return true
+            }
+            NativeBridge.KEY_INSTALL_AERIAL_VIEWS -> {
+                sounds.click(pan)
+                appCatalog.openAerialViewsStore()
+                return true
+            }
             NativeBridge.KEY_NEXT_AERIAL -> {
-                sounds.click()
-                aerialController.nextVideo()
+                sounds.click(pan)
+                if (wallpaperSource == StatePrefs.WALLPAPER_STATIC) {
+                    staticController.nextWallpaper(crossfade = true)
+                } else if (aerialInstalled) {
+                    aerialController.nextVideo()
+                }
                 return true
             }
             NativeBridge.KEY_TOGGLE_GLOW -> {
                 glowMode = (glowMode + 1) % 3
                 prefs.saveGlowMode(glowMode)
-                sounds.click()
+                sounds.click(pan)
                 return true
             }
             NativeBridge.KEY_TOGGLE_SOUNDS -> {
                 soundsEnabled = !soundsEnabled
                 sounds.enabled = soundsEnabled
                 prefs.saveSoundsEnabled(soundsEnabled)
-                if (soundsEnabled) sounds.click()
+                if (soundsEnabled) sounds.click(pan)
                 return true
             }
             NativeBridge.KEY_STATE_CHANGED -> {
-                sounds.click()
+                sounds.click(pan)
                 persistOrganization()
                 return true
             }
             NativeBridge.KEY_APP_INFO -> {
-                sounds.click()
+                sounds.click(pan)
                 NativeBridge.nativeTakePendingLaunch(nativeHandle)?.let(appCatalog::openAppInfo)
                 return true
             }
             NativeBridge.KEY_UNINSTALL_APP -> {
-                sounds.click()
+                sounds.click(pan)
                 NativeBridge.nativeTakePendingLaunch(nativeHandle)?.let(appCatalog::uninstall)
                 return true
             }
@@ -453,7 +639,13 @@ class MainActivity : Activity() {
                 aerialIntervalMin = NativeBridge.nativeGetAerialIntervalMin(nativeHandle)
                 prefs.saveAerialIntervalMin(aerialIntervalMin)
                 aerialController.setRotationIntervalMin(aerialIntervalMin)
-                sounds.click()
+                staticController.setRotationIntervalMin(aerialIntervalMin)
+                sounds.click(pan)
+                return true
+            }
+            NativeBridge.KEY_ONBOARDING_COMPLETE -> {
+                prefs.setOnboardingCompleted(true)
+                sounds.click(pan)
                 return true
             }
             else -> return true
@@ -486,7 +678,13 @@ class MainActivity : Activity() {
             runCatching { unregisterReceiver(packageReceiver) }
             receiverRegistered = false
         }
+        if (::updateManager.isInitialized) {
+            updateManager.onDestroy()
+        }
         scope.cancel()
+        if (::staticController.isInitialized) {
+            staticController.onDestroy()
+        }
         aerialController.onDestroy()
         sounds.release()
         if (nativeHandle != 0L) {

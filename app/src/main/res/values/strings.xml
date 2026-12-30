@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="accessibility_service_label">Z-Launcher (Botón Home)</string>
+    <string name="accessibility_service_description">Permite que el botón Home del mando abra Z-Launcher directamente en Google TV y Android TV. No lee el contenido de la pantalla.</string>
+</resources>

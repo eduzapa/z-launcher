@@ -1,0 +1,837 @@
+use std::collections::HashMap;
+use std::ptr;
+
+use log::{error, info};
+
+use crate::gl::*;
+use crate::math::cover_uv_rect;
+use crate::shaders::*;
+use crate::text::{FontPack, FontWeight, TextAtlas};
+
+pub struct GlTexture {
+    pub id: GLuint,
+    pub width: u32,
+    pub height: u32,
+}
+
+pub struct Renderer {
+    quad_vao: GLuint,
+
+    sdf_prog: GLuint,
+    sdf_loc: SdfLocs,
+
+    glass_prog: GLuint,
+    glass_loc: GlassLocs,
+
+    fast_tile_prog: GLuint,
+    fast_tile_loc: FastTileLocs,
+
+    backdrop_prog: GLuint,
+    backdrop_loc: BackdropLocs,
+
+    tex_prog: GLuint,
+    tex_loc: TexLocs,
+
+    blur_down_prog: GLuint,
+    blur_down_loc: BlurLocs,
+
+    blur_up_prog: GLuint,
+    blur_up_loc: BlurLocs,
+
+    blur_mix_prog: GLuint,
+    blur_mix_loc: BlurMixLocs,
+
+    text_prog: GLuint,
+    text_loc: TextLocs,
+
+    solid_prog: GLuint,
+    solid_loc: SolidLocs,
+
+    raw_backdrop: Option<GlTexture>,
+    blur_a: Option<FboTarget>,
+    blur_b: Option<FboTarget>,
+    blur_prev: Option<FboTarget>,
+    blur_curr: Option<FboTarget>,
+    blur_mixed: Option<FboTarget>,
+    heavy_blur: Option<FboTarget>,
+    pub has_backdrop: bool,
+    pub heavy_blur_dirty: bool,
+    pub blur_mix_dirty: bool,
+    pub blur_blend: f32,
+    pub backdrop_upload_buf: Vec<u8>,
+
+    pub default_wallpaper: Option<GlTexture>,
+    pub tile_textures: HashMap<String, GlTexture>,
+    pub atlas: TextAtlas,
+    pub glyphs_prewarmed: bool,
+
+    pub canvas_w: f32,
+    pub canvas_h: f32,
+    pub surface_w: u32,
+    pub surface_h: u32,
+    pub scale: f32,
+    pub aa_dp: f32,
+}
+
+struct SdfLocs {
+    canvas: GLint,
+    rect: GLint,
+    margin: GLint,
+    tilt: GLint,
+    size: GLint,
+    radius: GLint,
+    aa: GLint,
+    top_color: GLint,
+    bot_color: GLint,
+    fill_alpha: GLint,
+    sheen_alpha: GLint,
+    rim_bright: GLint,
+    rim_dim: GLint,
+    rim_width: GLint,
+    rim_alpha: GLint,
+    shadow_alpha: GLint,
+    shadow_blur: GLint,
+    shadow_drop_y: GLint,
+    glow_color: GLint,
+    glow_alpha: GLint,
+}
+
+struct GlassLocs {
+    canvas: GLint,
+    rect: GLint,
+    margin: GLint,
+    size: GLint,
+    radius: GLint,
+    aa: GLint,
+    blur: GLint,
+    has_backdrop: GLint,
+    tint: GLint,
+    alpha: GLint,
+    rim_strength: GLint,
+    shadow_alpha: GLint,
+    shadow_blur: GLint,
+    shadow_drop_y: GLint,
+    sheen_alpha: GLint,
+}
+
+struct FastTileLocs {
+    canvas: GLint,
+    rect: GLint,
+    uv_rect: GLint,
+    margin: GLint,
+    tex: GLint,
+    size: GLint,
+    radius: GLint,
+    aa: GLint,
+    alpha: GLint,
+}
+
+struct BackdropLocs {
+    tex: GLint,
+    has_backdrop: GLint,
+    tint: GLint,
+    alpha: GLint,
+}
+
+struct TexLocs {
+    canvas: GLint,
+    rect: GLint,
+    uv_rect: GLint,
+    tilt: GLint,
+    tex: GLint,
+    size: GLint,
+    radius: GLint,
+    aa: GLint,
+    alpha: GLint,
+    specular: GLint,
+}
+
+struct BlurLocs {
+    flip_y: GLint,
+    tex: GLint,
+    halfpixel: GLint,
+    offset: GLint,
+}
+
+struct BlurMixLocs {
+    flip_y: GLint,
+    blur_prev: GLint,
+    blur_curr: GLint,
+    blend: GLint,
+    sat: GLint,
+}
+
+struct TextLocs {
+    canvas: GLint,
+    rect: GLint,
+    uv_rect: GLint,
+    atlas: GLint,
+    color: GLint,
+}
+
+struct SolidLocs {
+    canvas: GLint,
+    rect: GLint,
+    color: GLint,
+}
+
+pub struct SdfCardParams {
+    pub rect: [f32; 4],
+    pub radius: f32,
+    pub margin: f32,
+    pub tilt: [f32; 2],
+    pub top_color: [f32; 4],
+    pub bot_color: [f32; 4],
+    pub fill_alpha: f32,
+    pub sheen_alpha: f32,
+    pub rim_bright: f32,
+    pub rim_dim: f32,
+    pub rim_width: f32,
+    pub rim_alpha: f32,
+    pub shadow_alpha: f32,
+    pub shadow_blur: f32,
+    pub shadow_drop_y: f32,
+    pub glow_color: [f32; 3],
+    pub glow_alpha: f32,
+}
+
+pub struct GlassParams {
+    pub rect: [f32; 4],
+    pub radius: f32,
+    pub margin: f32,
+    pub tint: f32,
+    pub alpha: f32,
+    pub rim_strength: f32,
+    pub shadow_alpha: f32,
+    pub shadow_blur: f32,
+    pub shadow_drop_y: f32,
+    pub sheen_alpha: f32,
+    pub heavy: bool,
+}
+
+impl Renderer {
+    pub unsafe fn new(canvas_w: f32, canvas_h: f32) -> Result<Self, String> {
+        let vendor = gl_string(GL_VENDOR);
+        let renderer = gl_string(GL_RENDERER);
+        let version = gl_string(GL_VERSION);
+        info!("GL initialized: vendor={vendor} renderer={renderer} version={version}");
+
+        let quad_verts: [f32; 12] = [
+            0.0, 0.0, 1.0, 0.0, 0.0, 1.0,
+            0.0, 1.0, 1.0, 0.0, 1.0, 1.0,
+        ];
+        let mut quad_vao = 0;
+        let mut quad_vbo = 0;
+        glGenVertexArrays(1, &mut quad_vao);
+        glGenBuffers(1, &mut quad_vbo);
+        glBindVertexArray(quad_vao);
+        glBindBuffer(GL_ARRAY_BUFFER, quad_vbo);
+        glBufferData(
+            GL_ARRAY_BUFFER,
+            (quad_verts.len() * std::mem::size_of::<f32>()) as GLsizeiptr,
+            quad_verts.as_ptr() as *const std::os::raw::c_void,
+            GL_STATIC_DRAW,
+        );
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 8, ptr::null());
+        glBindVertexArray(0);
+
+        let sdf_prog = compile_program(SDF_CARD_VERT, SDF_CARD_FRAG, "sdf")?;
+        let glass_prog = compile_program(GLASS_VERT, GLASS_FRAG, "glass")?;
+        let fast_tile_prog = compile_program(FAST_TILE_VERT, FAST_TILE_FRAG, "fast_tile")?;
+        let backdrop_prog = compile_program(BACKDROP_VERT, BACKDROP_FRAG, "backdrop")?;
+        let tex_prog = compile_program(TILE_TEX_VERT, TILE_TEX_FRAG, "tex")?;
+        let blur_down_prog = compile_program(FULLSCREEN_VERT, BLUR_DOWN_FRAG, "blur_down")?;
+        let blur_up_prog = compile_program(FULLSCREEN_VERT, BLUR_UP_FRAG, "blur_up")?;
+        let blur_mix_prog = compile_program(FULLSCREEN_VERT, BLUR_MIX_FRAG, "blur_mix")?;
+        let text_prog = compile_program(TEXT_VERT, TEXT_FRAG, "text")?;
+        let solid_prog = compile_program(SOLID_VERT, SOLID_FRAG, "solid")?;
+
+        let sdf_loc = SdfLocs {
+            canvas: uniform_loc(sdf_prog, "u_canvas"),
+            rect: uniform_loc(sdf_prog, "u_rect"),
+            margin: uniform_loc(sdf_prog, "u_margin"),
+            tilt: uniform_loc(sdf_prog, "u_tilt"),
+            size: uniform_loc(sdf_prog, "u_size"),
+            radius: uniform_loc(sdf_prog, "u_radius"),
+            aa: uniform_loc(sdf_prog, "u_aa"),
+            top_color: uniform_loc(sdf_prog, "u_top_color"),
+            bot_color: uniform_loc(sdf_prog, "u_bot_color"),
+            fill_alpha: uniform_loc(sdf_prog, "u_fill_alpha"),
+            sheen_alpha: uniform_loc(sdf_prog, "u_sheen_alpha"),
+            rim_bright: uniform_loc(sdf_prog, "u_rim_bright"),
+            rim_dim: uniform_loc(sdf_prog, "u_rim_dim"),
+            rim_width: uniform_loc(sdf_prog, "u_rim_width"),
+            rim_alpha: uniform_loc(sdf_prog, "u_rim_alpha"),
+            shadow_alpha: uniform_loc(sdf_prog, "u_shadow_alpha"),
+            shadow_blur: uniform_loc(sdf_prog, "u_shadow_blur"),
+            shadow_drop_y: uniform_loc(sdf_prog, "u_shadow_drop_y"),
+            glow_color: uniform_loc(sdf_prog, "u_glow_color"),
+            glow_alpha: uniform_loc(sdf_prog, "u_glow_alpha"),
+        };
+
+        let glass_loc = GlassLocs {
+            canvas: uniform_loc(glass_prog, "u_canvas"),
+            rect: uniform_loc(glass_prog, "u_rect"),
+            margin: uniform_loc(glass_prog, "u_margin"),
+            size: uniform_loc(glass_prog, "u_size"),
+            radius: uniform_loc(glass_prog, "u_radius"),
+            aa: uniform_loc(glass_prog, "u_aa"),
+            blur: uniform_loc(glass_prog, "u_blur"),
+            has_backdrop: uniform_loc(glass_prog, "u_has_backdrop"),
+            tint: uniform_loc(glass_prog, "u_tint"),
+            alpha: uniform_loc(glass_prog, "u_alpha"),
+            rim_strength: uniform_loc(glass_prog, "u_rim_strength"),
+            shadow_alpha: uniform_loc(glass_prog, "u_shadow_alpha"),
+            shadow_blur: uniform_loc(glass_prog, "u_shadow_blur"),
+            shadow_drop_y: uniform_loc(glass_prog, "u_shadow_drop_y"),
+            sheen_alpha: uniform_loc(glass_prog, "u_sheen_alpha"),
+        };
+
+        let fast_tile_loc = FastTileLocs {
+            canvas: uniform_loc(fast_tile_prog, "u_canvas"),
+            rect: uniform_loc(fast_tile_prog, "u_rect"),
+            uv_rect: uniform_loc(fast_tile_prog, "u_uv_rect"),
+            margin: uniform_loc(fast_tile_prog, "u_margin"),
+            tex: uniform_loc(fast_tile_prog, "u_tex"),
+            size: uniform_loc(fast_tile_prog, "u_size"),
+            radius: uniform_loc(fast_tile_prog, "u_radius"),
+            aa: uniform_loc(fast_tile_prog, "u_aa"),
+            alpha: uniform_loc(fast_tile_prog, "u_alpha"),
+        };
+
+        let backdrop_loc = BackdropLocs {
+            tex: uniform_loc(backdrop_prog, "u_tex"),
+            has_backdrop: uniform_loc(backdrop_prog, "u_has_backdrop"),
+            tint: uniform_loc(backdrop_prog, "u_tint"),
+            alpha: uniform_loc(backdrop_prog, "u_alpha"),
+        };
+
+        let tex_loc = TexLocs {
+            canvas: uniform_loc(tex_prog, "u_canvas"),
+            rect: uniform_loc(tex_prog, "u_rect"),
+            uv_rect: uniform_loc(tex_prog, "u_uv_rect"),
+            tilt: uniform_loc(tex_prog, "u_tilt"),
+            tex: uniform_loc(tex_prog, "u_tex"),
+            size: uniform_loc(tex_prog, "u_size"),
+            radius: uniform_loc(tex_prog, "u_radius"),
+            aa: uniform_loc(tex_prog, "u_aa"),
+            alpha: uniform_loc(tex_prog, "u_alpha"),
+            specular: uniform_loc(tex_prog, "u_specular"),
+        };
+
+        let blur_down_loc = BlurLocs {
+            flip_y: uniform_loc(blur_down_prog, "u_flip_y"),
+            tex: uniform_loc(blur_down_prog, "u_tex"),
+            halfpixel: uniform_loc(blur_down_prog, "u_halfpixel"),
+            offset: uniform_loc(blur_down_prog, "u_offset"),
+        };
+
+        let blur_up_loc = BlurLocs {
+            flip_y: uniform_loc(blur_up_prog, "u_flip_y"),
+            tex: uniform_loc(blur_up_prog, "u_tex"),
+            halfpixel: uniform_loc(blur_up_prog, "u_halfpixel"),
+            offset: uniform_loc(blur_up_prog, "u_offset"),
+        };
+
+        let blur_mix_loc = BlurMixLocs {
+            flip_y: uniform_loc(blur_mix_prog, "u_flip_y"),
+            blur_prev: uniform_loc(blur_mix_prog, "u_blur_prev"),
+            blur_curr: uniform_loc(blur_mix_prog, "u_blur_curr"),
+            blend: uniform_loc(blur_mix_prog, "u_blend"),
+            sat: uniform_loc(blur_mix_prog, "u_sat"),
+        };
+
+        let text_loc = TextLocs {
+            canvas: uniform_loc(text_prog, "u_canvas"),
+            rect: uniform_loc(text_prog, "u_rect"),
+            uv_rect: uniform_loc(text_prog, "u_uv_rect"),
+            atlas: uniform_loc(text_prog, "u_atlas"),
+            color: uniform_loc(text_prog, "u_color"),
+        };
+
+        let solid_loc = SolidLocs {
+            canvas: uniform_loc(solid_prog, "u_canvas"),
+            rect: uniform_loc(solid_prog, "u_rect"),
+            color: uniform_loc(solid_prog, "u_color"),
+        };
+
+        let blur_a = create_fbo_target(80, 45).ok();
+        let blur_b = create_fbo_target(40, 22).ok();
+        let blur_prev = create_fbo_target(160, 90).ok();
+        let blur_curr = create_fbo_target(160, 90).ok();
+        let blur_mixed = create_fbo_target(160, 90).ok();
+        let heavy_blur = create_fbo_target(160, 90).ok();
+        if blur_curr.is_none() || blur_prev.is_none() || blur_mixed.is_none() || blur_a.is_none() || blur_b.is_none() {
+            error!("Failed to create one or more Dual-Kawase blur FBOs");
+        }
+
+        let atlas = TextAtlas::new(1024, 1024);
+
+        Ok(Self {
+            quad_vao,
+            sdf_prog,
+            sdf_loc,
+            glass_prog,
+            glass_loc,
+            fast_tile_prog,
+            fast_tile_loc,
+            backdrop_prog,
+            backdrop_loc,
+            tex_prog,
+            tex_loc,
+            blur_down_prog,
+            blur_down_loc,
+            blur_up_prog,
+            blur_up_loc,
+            blur_mix_prog,
+            blur_mix_loc,
+            text_prog,
+            text_loc,
+            solid_prog,
+            solid_loc,
+            raw_backdrop: None,
+            blur_a,
+            blur_b,
+            blur_prev,
+            blur_curr,
+            blur_mixed,
+            heavy_blur,
+            has_backdrop: false,
+            heavy_blur_dirty: false,
+            blur_mix_dirty: false,
+            blur_blend: 1.0,
+            backdrop_upload_buf: Vec::new(),
+            default_wallpaper: None,
+            tile_textures: HashMap::new(),
+            atlas,
+            glyphs_prewarmed: false,
+            canvas_w,
+            canvas_h,
+            surface_w: 1920,
+            surface_h: 1080,
+            scale: 2.0,
+            aa_dp: 0.5,
+        })
+    }
+
+    pub unsafe fn set_viewport(&mut self, width: u32, height: u32) {
+        self.surface_w = width.max(1);
+        self.surface_h = height.max(1);
+        self.scale = (self.surface_w as f32 / self.canvas_w).max(0.5);
+        self.aa_dp = (1.0 / self.scale).max(0.25);
+        glViewport(0, 0, self.surface_w as GLsizei, self.surface_h as GLsizei);
+        self.atlas.clear();
+        self.glyphs_prewarmed = false;
+        info!(
+            "Surface resized: {}x{} (virtual {}x{}, scale={:.2}, aa={:.2}dp)",
+            self.surface_w, self.surface_h, self.canvas_w, self.canvas_h, self.scale, self.aa_dp
+        );
+    }
+
+    pub unsafe fn upload_tile_texture(&mut self, key: &str, width: u32, height: u32, rgba: &[u8]) {
+        if let Some(old) = self.tile_textures.remove(key) {
+            glDeleteTextures(1, &old.id);
+        }
+        let id = create_rgba_texture(width, height, Some(rgba));
+        self.tile_textures.insert(key.to_string(), GlTexture { id, width, height });
+    }
+
+    pub unsafe fn upload_default_wallpaper(&mut self, width: u32, height: u32, rgba: &[u8]) {
+        if let Some(old) = self.default_wallpaper.take() {
+            glDeleteTextures(1, &old.id);
+        }
+        let id = create_rgba_texture(width, height, Some(rgba));
+        self.default_wallpaper = Some(GlTexture { id, width, height });
+        if !self.has_backdrop {
+            self.blur_from_texture(id, width, height, true, true);
+        }
+    }
+
+    pub unsafe fn upload_backdrop_frame(&mut self, width: u32, height: u32, rgba: &[u8], need_heavy: bool) {
+        let reuse = self
+            .raw_backdrop
+            .as_ref()
+            .is_some_and(|t| t.width == width && t.height == height);
+        let tex_id = if reuse {
+            let id = self.raw_backdrop.as_ref().unwrap().id;
+            update_rgba_texture(id, width, height, rgba);
+            id
+        } else {
+            if let Some(old) = self.raw_backdrop.take() {
+                glDeleteTextures(1, &old.id);
+            }
+            let id = create_rgba_texture(width, height, Some(rgba));
+            self.raw_backdrop = Some(GlTexture { id, width, height });
+            id
+        };
+        self.blur_from_texture(tex_id, width, height, false, need_heavy);
+    }
+
+    unsafe fn blur_from_texture(
+        &mut self,
+        src_tex: GLuint,
+        src_w: u32,
+        src_h: u32,
+        instant: bool,
+        compute_heavy: bool,
+    ) {
+        if self.has_backdrop && !instant {
+            if self.blur_blend < 0.99 {
+                if self.blur_mix_dirty {
+                    self.ensure_mixed_blur();
+                }
+                std::mem::swap(&mut self.blur_prev, &mut self.blur_mixed);
+            } else {
+                std::mem::swap(&mut self.blur_prev, &mut self.blur_curr);
+            }
+            self.blur_blend = 0.0;
+        } else {
+            self.blur_blend = 1.0;
+        }
+
+        let (Some(a), Some(b), Some(prev), Some(curr)) =
+            (self.blur_a, self.blur_b, self.blur_prev, self.blur_curr)
+        else {
+            return;
+        };
+
+        glDisable(GL_BLEND);
+        glBindVertexArray(self.quad_vao);
+
+        self.run_blur_pass(self.blur_down_prog, &self.blur_down_loc, src_tex, src_w, src_h, a, true, 1.8);
+        self.run_blur_pass(self.blur_down_prog, &self.blur_down_loc, a.tex, a.width, a.height, b, false, 2.2);
+        self.run_blur_pass(self.blur_up_prog, &self.blur_up_loc, b.tex, b.width, b.height, a, false, 2.6);
+        self.run_blur_pass(self.blur_up_prog, &self.blur_up_loc, a.tex, a.width, a.height, curr, false, 3.0);
+
+        self.heavy_blur_dirty = true;
+        self.blur_mix_dirty = true;
+        if compute_heavy {
+            self.update_heavy_blur_locked();
+        }
+
+        if !self.has_backdrop || instant {
+            self.run_blur_pass(self.blur_up_prog, &self.blur_up_loc, curr.tex, curr.width, curr.height, prev, false, 0.0);
+            self.blur_blend = 1.0;
+        }
+
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glViewport(0, 0, self.surface_w as GLsizei, self.surface_h as GLsizei);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+        self.has_backdrop = true;
+    }
+
+    pub unsafe fn ensure_mixed_blur(&mut self) {
+        if !self.blur_mix_dirty || !self.has_backdrop {
+            return;
+        }
+        let (Some(prev), Some(curr), Some(mixed)) = (self.blur_prev, self.blur_curr, self.blur_mixed) else {
+            return;
+        };
+        glDisable(GL_BLEND);
+        glBindVertexArray(self.quad_vao);
+        glBindFramebuffer(GL_FRAMEBUFFER, mixed.fbo);
+        glViewport(0, 0, mixed.width as GLsizei, mixed.height as GLsizei);
+        glUseProgram(self.blur_mix_prog);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, prev.tex);
+        glUniform1i(self.blur_mix_loc.blur_prev, 0);
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, curr.tex);
+        glUniform1i(self.blur_mix_loc.blur_curr, 1);
+        glUniform1f(self.blur_mix_loc.flip_y, 0.0);
+        glUniform1f(self.blur_mix_loc.blend, self.blur_blend);
+        glUniform1f(self.blur_mix_loc.sat, 1.12);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glViewport(0, 0, self.surface_w as GLsizei, self.surface_h as GLsizei);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+        self.blur_mix_dirty = false;
+    }
+
+    pub unsafe fn ensure_heavy_blur(&mut self) {
+        if !self.heavy_blur_dirty || !self.has_backdrop {
+            return;
+        }
+        glDisable(GL_BLEND);
+        glBindVertexArray(self.quad_vao);
+        self.update_heavy_blur_locked();
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glViewport(0, 0, self.surface_w as GLsizei, self.surface_h as GLsizei);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    }
+
+    unsafe fn update_heavy_blur_locked(&mut self) {
+        let (Some(a), Some(b), Some(heavy)) = (self.blur_a, self.blur_b, self.heavy_blur) else {
+            return;
+        };
+        self.run_blur_pass(self.blur_up_prog, &self.blur_up_loc, b.tex, b.width, b.height, a, false, 3.4);
+        self.run_blur_pass(self.blur_up_prog, &self.blur_up_loc, a.tex, a.width, a.height, heavy, false, 3.8);
+        self.heavy_blur_dirty = false;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn run_blur_pass(
+        &self,
+        prog: GLuint,
+        loc: &BlurLocs,
+        src_tex: GLuint,
+        src_w: u32,
+        src_h: u32,
+        dst: FboTarget,
+        flip_y: bool,
+        offset: f32,
+    ) {
+        glBindFramebuffer(GL_FRAMEBUFFER, dst.fbo);
+        glViewport(0, 0, dst.width as GLsizei, dst.height as GLsizei);
+        glUseProgram(prog);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, src_tex);
+        glUniform1i(loc.tex, 0);
+        glUniform1f(loc.flip_y, if flip_y { 1.0 } else { 0.0 });
+        glUniform2f(loc.halfpixel, 0.5 / src_w.max(1) as f32, 0.5 / src_h.max(1) as f32);
+        glUniform1f(loc.offset, offset);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+    }
+
+    pub unsafe fn begin_frame(&self, clear: bool) {
+        glDisable(GL_DEPTH_TEST);
+        glDisable(GL_CULL_FACE);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+        if clear {
+            glClearColor(0.0, 0.0, 0.0, 0.0);
+            glClear(GL_COLOR_BUFFER_BIT);
+        }
+        glBindVertexArray(self.quad_vao);
+    }
+
+    pub unsafe fn draw_fast_backdrop(&self, tint: f32, alpha: f32, opaque: bool, use_mixed: bool) {
+        if alpha <= 0.004 {
+            return;
+        }
+        if opaque {
+            glDisable(GL_BLEND);
+        }
+        let l = &self.backdrop_loc;
+        glUseProgram(self.backdrop_prog);
+        let target = if use_mixed {
+            self.blur_mixed.as_ref().or(self.blur_curr.as_ref())
+        } else {
+            self.heavy_blur.as_ref()
+        };
+        let use_bg = self.has_backdrop && target.is_some();
+        glUniform1f(l.has_backdrop, if use_bg { 1.0 } else { 0.0 });
+        if let Some(t) = target.filter(|_| use_bg) {
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, t.tex);
+            glUniform1i(l.tex, 0);
+        }
+        glUniform1f(l.tint, tint);
+        glUniform1f(l.alpha, alpha);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        if opaque {
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+        }
+    }
+
+    pub unsafe fn draw_fast_tile(&self, tex: &GlTexture, rect: [f32; 4], radius: f32, alpha: f32) {
+        let uv_rect = cover_uv_rect(tex.width as f32, tex.height as f32, rect[2], rect[3]);
+        let l = &self.fast_tile_loc;
+        glUseProgram(self.fast_tile_prog);
+        glUniform2f(l.canvas, self.canvas_w, self.canvas_h);
+        glUniform4f(l.rect, rect[0], rect[1], rect[2], rect[3]);
+        glUniform4f(l.uv_rect, uv_rect[0], uv_rect[1], uv_rect[2], uv_rect[3]);
+        glUniform1f(l.margin, 7.0);
+        glUniform2f(l.size, rect[2], rect[3]);
+        glUniform1f(l.radius, radius);
+        glUniform1f(l.aa, self.aa_dp);
+        glUniform1f(l.alpha, alpha);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, tex.id);
+        glUniform1i(l.tex, 0);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+    }
+
+    pub unsafe fn draw_sdf_card(&self, p: &SdfCardParams) {
+        let l = &self.sdf_loc;
+        glUseProgram(self.sdf_prog);
+        glUniform2f(l.canvas, self.canvas_w, self.canvas_h);
+        glUniform4f(l.rect, p.rect[0], p.rect[1], p.rect[2], p.rect[3]);
+        glUniform1f(l.margin, p.margin);
+        glUniform2f(l.tilt, p.tilt[0], p.tilt[1]);
+        glUniform2f(l.size, p.rect[2], p.rect[3]);
+        glUniform1f(l.radius, p.radius);
+        glUniform1f(l.aa, self.aa_dp);
+        glUniform4f(l.top_color, p.top_color[0], p.top_color[1], p.top_color[2], p.top_color[3]);
+        glUniform4f(l.bot_color, p.bot_color[0], p.bot_color[1], p.bot_color[2], p.bot_color[3]);
+        glUniform1f(l.fill_alpha, p.fill_alpha);
+        glUniform1f(l.sheen_alpha, p.sheen_alpha);
+        glUniform1f(l.rim_bright, p.rim_bright);
+        glUniform1f(l.rim_dim, p.rim_dim);
+        glUniform1f(l.rim_width, p.rim_width);
+        glUniform1f(l.rim_alpha, p.rim_alpha);
+        glUniform1f(l.shadow_alpha, p.shadow_alpha);
+        glUniform1f(l.shadow_blur, p.shadow_blur);
+        glUniform1f(l.shadow_drop_y, p.shadow_drop_y);
+        glUniform3f(l.glow_color, p.glow_color[0], p.glow_color[1], p.glow_color[2]);
+        glUniform1f(l.glow_alpha, p.glow_alpha);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+    }
+
+    pub unsafe fn draw_glass(&self, p: &GlassParams) {
+        let l = &self.glass_loc;
+        glUseProgram(self.glass_prog);
+        glUniform2f(l.canvas, self.canvas_w, self.canvas_h);
+        glUniform4f(l.rect, p.rect[0], p.rect[1], p.rect[2], p.rect[3]);
+        glUniform1f(l.margin, p.margin);
+        glUniform2f(l.size, p.rect[2], p.rect[3]);
+        glUniform1f(l.radius, p.radius);
+        glUniform1f(l.aa, self.aa_dp);
+
+        let target_tex = if p.heavy {
+            self.heavy_blur.as_ref()
+        } else {
+            self.blur_mixed.as_ref().or(self.blur_curr.as_ref())
+        };
+        let use_backdrop = self.has_backdrop && target_tex.is_some();
+        glUniform1f(l.has_backdrop, if use_backdrop { 1.0 } else { 0.0 });
+        if let Some(t) = target_tex.filter(|_| use_backdrop) {
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, t.tex);
+            glUniform1i(l.blur, 0);
+        }
+
+        glUniform1f(l.tint, p.tint);
+        glUniform1f(l.alpha, p.alpha);
+        glUniform1f(l.rim_strength, p.rim_strength);
+        glUniform1f(l.shadow_alpha, p.shadow_alpha);
+        glUniform1f(l.shadow_blur, p.shadow_blur);
+        glUniform1f(l.shadow_drop_y, p.shadow_drop_y);
+        glUniform1f(l.sheen_alpha, p.sheen_alpha);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn draw_texture_rect(
+        &self,
+        tex: &GlTexture,
+        rect: [f32; 4],
+        radius: f32,
+        alpha: f32,
+        specular: f32,
+        tilt: [f32; 2],
+        cover: bool,
+    ) {
+        let uv_rect = if cover {
+            cover_uv_rect(tex.width as f32, tex.height as f32, rect[2], rect[3])
+        } else {
+            [0.0, 0.0, 1.0, 1.0]
+        };
+        let l = &self.tex_loc;
+        glUseProgram(self.tex_prog);
+        glUniform2f(l.canvas, self.canvas_w, self.canvas_h);
+        glUniform4f(l.rect, rect[0], rect[1], rect[2], rect[3]);
+        glUniform4f(l.uv_rect, uv_rect[0], uv_rect[1], uv_rect[2], uv_rect[3]);
+        glUniform2f(l.tilt, tilt[0], tilt[1]);
+        glUniform2f(l.size, rect[2], rect[3]);
+        glUniform1f(l.radius, radius);
+        glUniform1f(l.aa, self.aa_dp);
+        glUniform1f(l.alpha, alpha);
+        glUniform1f(l.specular, specular);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, tex.id);
+        glUniform1i(l.tex, 0);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+    }
+
+    pub unsafe fn draw_solid_rect(&self, rect: [f32; 4], color: [f32; 4]) {
+        let a = color[3];
+        if a <= 0.002 {
+            return;
+        }
+        let l = &self.solid_loc;
+        glUseProgram(self.solid_prog);
+        glUniform2f(l.canvas, self.canvas_w, self.canvas_h);
+        glUniform4f(l.rect, rect[0], rect[1], rect[2], rect[3]);
+        glUniform4f(l.color, color[0] * a, color[1] * a, color[2] * a, a);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+    }
+
+    pub unsafe fn prewarm_ui_glyphs(&mut self, fonts: &FontPack) {
+        const UI_CHARS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyzáéíóúñÁÉÍÓÚÑ0123456789 .,-·:+&'()/!…";
+        self.atlas.prewarm(fonts, FontWeight::SemiBold, 38.0, self.scale, "0123456789: ");
+        self.atlas.prewarm(fonts, FontWeight::SemiBold, 17.0, self.scale, UI_CHARS);
+        self.atlas.prewarm(fonts, FontWeight::SemiBold, 14.5, self.scale, UI_CHARS);
+        self.atlas.prewarm(fonts, FontWeight::SemiBold, 13.5, self.scale, "0123456789: AMPM");
+        self.atlas.prewarm(fonts, FontWeight::Medium, 13.5, self.scale, UI_CHARS);
+        self.atlas.prewarm(fonts, FontWeight::Medium, 12.5, self.scale, UI_CHARS);
+        self.atlas.prewarm(fonts, FontWeight::Medium, 11.5, self.scale, UI_CHARS);
+        self.glyphs_prewarmed = true;
+        info!("Prewarmed UI glyph atlas");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn draw_text(
+        &mut self,
+        fonts: &FontPack,
+        weight: FontWeight,
+        size_dp: f32,
+        render_scale: f32,
+        text: &str,
+        x_dp: f32,
+        baseline_y_dp: f32,
+        letter_spacing_dp: f32,
+        color: [f32; 4],
+        shadow_alpha: f32,
+        shadow_offset_y: f32,
+    ) {
+        if text.is_empty() || color[3] <= 0.005 {
+            return;
+        }
+        let l = &self.text_loc;
+        glUseProgram(self.text_prog);
+        glUniform2f(l.canvas, self.canvas_w, self.canvas_h);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, self.atlas.texture());
+        glUniform1i(l.atlas, 0);
+
+        if shadow_alpha > 0.005 {
+            self.atlas.draw_text_run(
+                fonts,
+                weight,
+                size_dp,
+                self.scale,
+                render_scale,
+                text,
+                x_dp,
+                baseline_y_dp + shadow_offset_y,
+                letter_spacing_dp,
+                [0.0, 0.0, 0.0, shadow_alpha * color[3]],
+                l.rect,
+                l.uv_rect,
+                l.color,
+            );
+        }
+
+        self.atlas.draw_text_run(
+            fonts,
+            weight,
+            size_dp,
+            self.scale,
+            render_scale,
+            text,
+            x_dp,
+            baseline_y_dp,
+            letter_spacing_dp,
+            color,
+            l.rect,
+            l.uv_rect,
+            l.color,
+        );
+    }
+}

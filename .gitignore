@@ -1,0 +1,15 @@
+reference/
+local.properties
+.gradle/
+build/
+app/build/
+app/src/main/jniLibs/
+core/build/
+target/
+rust/target/
+*.apk
+*.aab
+keystore.properties
+.idea/
+*.iml
+.DS_Store

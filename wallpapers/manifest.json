@@ -1,0 +1,45 @@
+{
+  "version": 1,
+  "wallpapers": [
+    {
+      "id": "01_northern_lights_myvatn",
+      "title": "Northern Lights · Mývatn",
+      "file": "01_northern_lights_myvatn.jpg"
+    },
+    {
+      "id": "02_aurora_tasman_sea",
+      "title": "Aurora Australis · Tasman Sea",
+      "file": "02_aurora_tasman_sea.jpg"
+    },
+    {
+      "id": "03_monte_rosa_alps",
+      "title": "Monte Rosa · Italian Alps",
+      "file": "03_monte_rosa_alps.jpg"
+    },
+    {
+      "id": "04_lake_clearwater_nz",
+      "title": "Lake Clearwater · New Zealand",
+      "file": "04_lake_clearwater_nz.jpg"
+    },
+    {
+      "id": "05_atacama_catedrales_tara",
+      "title": "Catedrales de Tara · Atacama",
+      "file": "05_atacama_catedrales_tara.jpg"
+    },
+    {
+      "id": "06_flysch_zumaia_spain",
+      "title": "Flysch Coast · Zumaia",
+      "file": "06_flysch_zumaia_spain.jpg"
+    },
+    {
+      "id": "07_glacier_alaska",
+      "title": "Glacier · Prince William Sound",
+      "file": "07_glacier_alaska.jpg"
+    },
+    {
+      "id": "08_la_hague_star_trails",
+      "title": "Star Trails · La Hague",
+      "file": "08_la_hague_star_trails.jpg"
+    }
+  ]
+}

@@ -37,6 +37,10 @@ object NativeBridge {
     const val UPDATE_NEED_PERMISSION = 4
     const val UPDATE_ERROR = 5
 
+    const val DEFAULT_LAUNCHER_NONE = DefaultLauncherPolicy.MODE_NONE
+    const val DEFAULT_LAUNCHER_SYSTEM = DefaultLauncherPolicy.MODE_SYSTEM
+    const val DEFAULT_LAUNCHER_ACCESSIBILITY = DefaultLauncherPolicy.MODE_ACCESSIBILITY
+
     external fun nativeCreate(): Long
     external fun nativeDestroy(handle: Long)
     external fun nativeSetFonts(
@@ -60,8 +64,8 @@ object NativeBridge {
     )
     external fun nativeSetDeviceStatus(
         handle: Long,
-        isDefaultLauncher: Boolean,
-        usesAccessibilityOverride: Boolean,
+        defaultLauncherMode: Int,
+        usesAccessibilityFallback: Boolean,
         displayHz: Int,
     )
     external fun nativeSetAppVersion(

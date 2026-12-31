@@ -103,6 +103,10 @@ pub(crate) const WALLPAPER_STATIC: i32 = 1;
 
 pub const UPDATE_NONE: i32 = 0;
 pub const UPDATE_AVAILABLE: i32 = 1;
+
+pub const DEFAULT_LAUNCHER_NONE: i32 = 0;
+pub const DEFAULT_LAUNCHER_SYSTEM: i32 = 1;
+pub const DEFAULT_LAUNCHER_ACCESSIBILITY: i32 = 2;
 pub const UPDATE_DOWNLOADING: i32 = 2;
 pub const UPDATE_INSTALLING: i32 = 3;
 pub const UPDATE_NEED_PERMISSION: i32 = 4;
@@ -281,8 +285,8 @@ struct SharedState {
     wallpaper_source: i32,
     wallpaper_status: String,
     static_pack_count: i32,
-    is_default_launcher: bool,
-    uses_accessibility_override: bool,
+    default_launcher_mode: i32,
+    uses_accessibility_fallback: bool,
     display_hz: i32,
     onboarding: OnboardingState,
     app_version: String,
@@ -362,8 +366,8 @@ impl SharedState {
             wallpaper_source: WALLPAPER_AERIAL,
             wallpaper_status: "Aerial Views".to_string(),
             static_pack_count: 1,
-            is_default_launcher: false,
-            uses_accessibility_override: false,
+            default_launcher_mode: DEFAULT_LAUNCHER_NONE,
+            uses_accessibility_fallback: false,
             display_hz: 60,
             onboarding: OnboardingState::new(),
             app_version: String::new(),
@@ -886,7 +890,7 @@ impl Engine {
         if let Ok(mut s) = self.state.lock() {
             if active {
                 s.mode = Mode::Onboarding;
-                let is_def = s.is_default_launcher;
+                let is_def = s.default_launcher_mode != DEFAULT_LAUNCHER_NONE;
                 s.onboarding.activate(is_def);
                 s.update_focus_targets();
             } else if s.mode == Mode::Onboarding {
@@ -903,16 +907,17 @@ impl Engine {
 
     pub fn set_device_status(
         &self,
-        is_default_launcher: bool,
-        uses_accessibility_override: bool,
+        default_launcher_mode: i32,
+        uses_accessibility_fallback: bool,
         display_hz: i32,
     ) {
         if let Ok(mut s) = self.state.lock() {
-            s.is_default_launcher = is_default_launcher;
-            s.uses_accessibility_override = uses_accessibility_override;
+            s.default_launcher_mode = default_launcher_mode;
+            s.uses_accessibility_fallback = uses_accessibility_fallback;
             s.display_hz = display_hz.max(30);
             if s.mode == Mode::Onboarding {
-                s.onboarding.sync_device_status(true, is_default_launcher);
+                let is_def = default_launcher_mode != DEFAULT_LAUNCHER_NONE;
+                s.onboarding.sync_device_status(true, is_def);
                 s.update_focus_targets();
             }
         }
@@ -1396,7 +1401,7 @@ impl Engine {
                 KEYCODE_BACK | KEYCODE_DPAD_LEFT | KEYCODE_DPAD_RIGHT | KEYCODE_DPAD_UP | KEYCODE_DPAD_DOWN
                     if s.mode == Mode::Onboarding =>
                 {
-                    let is_def = s.is_default_launcher;
+                    let is_def = s.default_launcher_mode != DEFAULT_LAUNCHER_NONE;
                     let wp_src = s.wallpaper_source;
                     let aerial_inst = s.aerial_installed;
                     let code = s.onboarding.handle_dpad(key_code, repeat_count, is_def, wp_src, aerial_inst);
@@ -1924,7 +1929,7 @@ impl Engine {
             }
             return match s.mode {
                 Mode::Onboarding => {
-                    let is_def = s.is_default_launcher;
+                    let is_def = s.default_launcher_mode != DEFAULT_LAUNCHER_NONE;
                     let wp_src = s.wallpaper_source;
                     match s.onboarding.handle_select(is_def, wp_src) {
                         OnboardingSelectResult::Action(code) => {
@@ -2271,12 +2276,12 @@ impl Engine {
             let wallpaper_status = s.wallpaper_status.clone();
             let static_pack_count = s.static_pack_count;
             let is_static = wallpaper_source == WALLPAPER_STATIC;
-            let is_default_launcher = s.is_default_launcher;
-            let uses_accessibility_override = s.uses_accessibility_override;
+            let default_launcher_mode = s.default_launcher_mode;
+            let uses_accessibility_fallback = s.uses_accessibility_fallback;
             let display_hz = s.display_hz;
             let onb_draw = s.onboarding.draw_data(
-                is_default_launcher,
-                uses_accessibility_override,
+                default_launcher_mode,
+                uses_accessibility_fallback,
                 wallpaper_source,
                 aerial_installed,
                 static_pack_count,
@@ -2760,10 +2765,10 @@ impl Engine {
                             1 => "1 app oculta".to_string(),
                             n => format!("{n} apps ocultas"),
                         };
-                        let default_sub = if is_default_launcher {
-                            "Activo"
-                        } else {
-                            "Establecer ahora"
+                        let default_sub = match default_launcher_mode {
+                            DEFAULT_LAUNCHER_SYSTEM => "Activo (Sistema)",
+                            DEFAULT_LAUNCHER_ACCESSIBILITY => "Activo (Accesibilidad)",
+                            _ => "Establecer ahora",
                         };
                         let update_title = match update_state {
                             UPDATE_DOWNLOADING => format!("Descargando v{update_version}"),

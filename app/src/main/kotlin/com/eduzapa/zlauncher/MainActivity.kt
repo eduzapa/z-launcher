@@ -436,8 +436,8 @@ class MainActivity : Activity() {
         if (nativeHandle != 0L) {
             NativeBridge.nativeSetDeviceStatus(
                 nativeHandle,
-                appCatalog.isDefaultLauncher(),
-                appCatalog.usesAccessibilityHomeOverride(),
+                appCatalog.defaultLauncherMode(),
+                appCatalog.usesAccessibilityFallback(),
                 hz,
             )
         }
@@ -598,7 +598,10 @@ class MainActivity : Activity() {
             NativeBridge.KEY_DEFAULT_LAUNCHER -> {
                 sounds.click(pan)
                 roleRequestStartMs = SystemClock.elapsedRealtime()
-                appCatalog.openDefaultLauncherSettings(this, REQ_ROLE_HOME)
+                val launchedRoleDialog = appCatalog.openDefaultLauncherSettings(this, REQ_ROLE_HOME)
+                if (!launchedRoleDialog) {
+                    pushDeviceStatus()
+                }
                 return true
             }
             NativeBridge.KEY_INSTALL_UPDATE -> {
@@ -679,11 +682,23 @@ class MainActivity : Activity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == REQ_ROLE_HOME) {
-            pushDeviceStatus()
             val elapsedMs = SystemClock.elapsedRealtime() - roleRequestStartMs
-            if (resultCode != RESULT_OK && !appCatalog.isDefaultLauncher() && elapsedMs < 350L) {
-                Log.i(TAG, "ROLE_HOME dismissed silently in ${elapsedMs}ms, opening Home settings fallback")
-                appCatalog.openHomeSettingsFallback()
+            val isSystemDefault = appCatalog.isSystemDefaultLauncher()
+            if (DefaultLauncherPolicy.shouldFallbackToAccessibilityAfterRoleResult(
+                    resultOk = resultCode == RESULT_OK,
+                    isSystemDefault = isSystemDefault,
+                    elapsedMs = elapsedMs,
+                )
+            ) {
+                Log.i(
+                    TAG,
+                    "ROLE_HOME did not grant default (resultCode=$resultCode, elapsedMs=${elapsedMs}ms), opening Accessibility settings",
+                )
+                appCatalog.markRoleHomeRejected()
+                pushDeviceStatus()
+                appCatalog.openAccessibilitySettings()
+            } else {
+                pushDeviceStatus()
             }
         }
     }

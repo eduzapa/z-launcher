@@ -129,14 +129,14 @@ pub extern "system" fn Java_com_eduzapa_zlauncher_NativeBridge_nativeSetDeviceSt
     _env: JNIEnv,
     _cls: JClass,
     handle: jlong,
-    is_default_launcher: jboolean,
-    uses_accessibility_override: jboolean,
+    default_launcher_mode: jint,
+    uses_accessibility_fallback: jboolean,
     display_hz: jint,
 ) {
     if let Some(engine) = unsafe { engine_ref(handle) } {
         engine.set_device_status(
-            is_default_launcher == JNI_TRUE,
-            uses_accessibility_override == JNI_TRUE,
+            default_launcher_mode,
+            uses_accessibility_fallback == JNI_TRUE,
             display_hz,
         );
     }

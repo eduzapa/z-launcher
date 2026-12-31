@@ -2,9 +2,11 @@ package com.eduzapa.zlauncher
 
 import android.app.Activity
 import android.app.role.RoleManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.pm.ResolveInfo
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.drawable.AdaptiveIconDrawable
@@ -48,6 +50,7 @@ class AppCatalog(
     private val prefs: StatePrefs,
 ) {
     private val pm = context.packageManager
+    private var roleHomeRejected: Boolean = false
 
     // Compact 2 MB cache keeps dock icons instant on EGL recovery while minimizing Java heap.
     private val artCache = object : LruCache<String, EncodedTileArt>(2 * 1024) {
@@ -155,15 +158,46 @@ class AppCatalog(
         }
     }
 
-    private fun resolvedHomePackage(): String? {
-        val homeIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
-        val resolved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            pm.resolveActivity(homeIntent, PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_DEFAULT_ONLY.toLong()))
+    private fun resolveActivityCompat(intent: Intent, flags: Int): ResolveInfo? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.resolveActivity(intent, PackageManager.ResolveInfoFlags.of(flags.toLong()))
         } else {
             @Suppress("DEPRECATION")
-            pm.resolveActivity(homeIntent, PackageManager.MATCH_DEFAULT_ONLY)
+            pm.resolveActivity(intent, flags)
         }
-        return resolved?.activityInfo?.packageName
+
+    private fun queryIntentActivitiesCompat(intent: Intent, flags: Int): List<ResolveInfo> =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.queryIntentActivities(intent, PackageManager.ResolveInfoFlags.of(flags.toLong()))
+        } else {
+            @Suppress("DEPRECATION")
+            pm.queryIntentActivities(intent, flags)
+        }
+
+    private fun getActivitiesCompat(packageName: String): List<ActivityCandidate> = runCatching {
+        val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.getPackageInfo(
+                packageName,
+                PackageManager.PackageInfoFlags.of(PackageManager.GET_ACTIVITIES.toLong()),
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            pm.getPackageInfo(packageName, PackageManager.GET_ACTIVITIES)
+        }
+        info.activities.orEmpty().map { ai ->
+            ActivityCandidate(
+                packageName = ai.packageName,
+                className = ai.name,
+                exported = ai.exported,
+                enabled = ai.enabled,
+                permission = ai.permission,
+            )
+        }
+    }.getOrDefault(emptyList())
+
+    private fun resolvedHomePackage(): String? {
+        val homeIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+        return resolveActivityCompat(homeIntent, PackageManager.MATCH_DEFAULT_ONLY)?.activityInfo?.packageName
     }
 
     fun isAerialViewsInstalled(): Boolean = runCatching {
@@ -204,54 +238,159 @@ class AppCatalog(
         return false
     }
 
-    fun isDefaultLauncher(): Boolean =
-        resolvedHomePackage() == context.packageName || HomeAccessibilityService.isEnabled(context)
-
-    fun usesAccessibilityHomeOverride(): Boolean {
-        val currentHome = resolvedHomePackage()
-        return currentHome in HomeAccessibilityService.STOCK_HOME_PACKAGES ||
-            currentHome == HomeAccessibilityService.SETUP_WRAITH_PACKAGE
+    fun isSystemDefaultLauncher(): Boolean {
+        val roleHeld = runCatching {
+            context.getSystemService(RoleManager::class.java)?.isRoleHeld(RoleManager.ROLE_HOME) == true
+        }.getOrDefault(false)
+        return roleHeld || resolvedHomePackage() == context.packageName
     }
+
+    fun isAccessibilityOverrideEnabled(): Boolean = HomeAccessibilityService.isEnabled(context)
+
+    fun defaultLauncherMode(): Int = DefaultLauncherPolicy.computeMode(
+        isSystemDefault = isSystemDefaultLauncher(),
+        isAccessibilityEnabled = isAccessibilityOverrideEnabled(),
+    )
+
+    fun isDefaultLauncher(): Boolean = defaultLauncherMode() != NativeBridge.DEFAULT_LAUNCHER_NONE
+
+    fun markRoleHomeRejected() {
+        roleHomeRejected = true
+    }
+
+    fun canRequestHomeRole(): Boolean {
+        if (roleHomeRejected) return false
+        val roleManager = context.getSystemService(RoleManager::class.java) ?: return false
+        val available = runCatching { roleManager.isRoleAvailable(RoleManager.ROLE_HOME) }.getOrDefault(false)
+        if (!available) return false
+        val intent = runCatching { roleManager.createRequestRoleIntent(RoleManager.ROLE_HOME) }.getOrNull()
+            ?: return false
+        val resolved = resolveActivityCompat(intent, PackageManager.MATCH_DEFAULT_ONLY) ?: return false
+        return !DefaultLauncherPolicy.isFrameworkStub(resolved.activityInfo?.packageName, resolved.activityInfo?.name)
+    }
+
+    fun usesAccessibilityFallback(): Boolean = !isSystemDefaultLauncher() && !canRequestHomeRole()
 
     @Suppress("DEPRECATION")
     fun openDefaultLauncherSettings(activity: Activity, requestCode: Int): Boolean {
-        if (usesAccessibilityHomeOverride()) {
-            openAccessibilitySettings()
+        if (isSystemDefaultLauncher()) {
+            openHomeSettingsFallback()
             return false
         }
-        if (!isDefaultLauncher()) {
+        if (!roleHomeRejected) {
             val roleManager = context.getSystemService(RoleManager::class.java)
-            if (roleManager != null && roleManager.isRoleAvailable(RoleManager.ROLE_HOME)) {
-                val started = runCatching {
-                    val intent = roleManager.createRequestRoleIntent(RoleManager.ROLE_HOME)
-                    activity.startActivityForResult(intent, requestCode)
-                    Log.i(TAG, "Opened default launcher settings via RoleManager.ROLE_HOME")
-                    true
-                }.onFailure {
-                    Log.w(TAG, "RoleManager.ROLE_HOME request failed, falling back", it)
-                }.getOrDefault(false)
-                if (started) return true
+            if (roleManager != null && runCatching { roleManager.isRoleAvailable(RoleManager.ROLE_HOME) }.getOrDefault(false)) {
+                val intent = runCatching { roleManager.createRequestRoleIntent(RoleManager.ROLE_HOME) }.getOrNull()
+                val resolved = intent?.let { resolveActivityCompat(it, PackageManager.MATCH_DEFAULT_ONLY) }
+                if (
+                    intent != null &&
+                    resolved != null &&
+                    !DefaultLauncherPolicy.isFrameworkStub(resolved.activityInfo?.packageName, resolved.activityInfo?.name)
+                ) {
+                    val started = runCatching {
+                        activity.startActivityForResult(intent, requestCode)
+                        Log.i(TAG, "Opened default launcher settings via RoleManager.ROLE_HOME")
+                        true
+                    }.onFailure {
+                        Log.w(TAG, "RoleManager.ROLE_HOME request failed, falling back", it)
+                    }.getOrDefault(false)
+                    if (started) return true
+                } else {
+                    Log.i(TAG, "RoleManager.ROLE_HOME unavailable or resolved to stub (${resolved?.activityInfo?.packageName}/${resolved?.activityInfo?.name})")
+                }
             }
+            roleHomeRejected = true
         }
-        openHomeSettingsFallback()
+        openAccessibilitySettings()
         return false
     }
 
-    private fun openAccessibilitySettings() {
-        val candidates = listOf(
-            "ACTION_ACCESSIBILITY_SETTINGS" to Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS),
-            "ACTION_SETTINGS" to Intent(Settings.ACTION_SETTINGS),
-        )
-        for ((name, intent) in candidates) {
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    private fun launchImplicitNonStub(name: String, intent: Intent): Boolean {
+        val matches = queryIntentActivitiesCompat(intent, PackageManager.MATCH_DEFAULT_ONLY)
+        for (info in matches) {
+            val ai = info.activityInfo ?: continue
+            val candidate = ActivityCandidate(
+                packageName = ai.packageName,
+                className = ai.name,
+                exported = ai.exported,
+                enabled = ai.enabled,
+                permission = ai.permission,
+            )
+            if (!DefaultLauncherPolicy.isLaunchableRealActivity(candidate)) continue
+            val target = Intent(intent).apply {
+                component = ComponentName(ai.packageName, ai.name)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
             val launched = runCatching {
-                context.startActivity(intent)
-                Log.i(TAG, "Opened Accessibility settings for Home button override ($name)")
+                context.startActivity(target)
+                Log.i(TAG, "Opened $name via ${ai.packageName}/${ai.name}")
                 true
             }.onFailure {
-                Log.w(TAG, "Failed to open $name", it)
+                Log.w(TAG, "Failed to open $name via ${ai.packageName}/${ai.name}", it)
             }.getOrDefault(false)
-            if (launched) return
+            if (launched) return true
+        }
+        return false
+    }
+
+    private fun launchExplicitComponent(name: String, pkg: String, cls: String): Boolean {
+        val intent = Intent().apply {
+            component = ComponentName(pkg, cls)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        // Use flag 0 so explicit TvSettings activities without an intent-filter/CATEGORY_DEFAULT resolve.
+        val resolved = resolveActivityCompat(intent, 0) ?: return false
+        val ai = resolved.activityInfo ?: return false
+        val candidate = ActivityCandidate(
+            packageName = ai.packageName,
+            className = ai.name,
+            exported = ai.exported,
+            enabled = ai.enabled,
+            permission = ai.permission,
+        )
+        if (!DefaultLauncherPolicy.isLaunchableRealActivity(candidate)) return false
+        return runCatching {
+            context.startActivity(intent)
+            Log.i(TAG, "Opened $name via ${ai.packageName}/${ai.name}")
+            true
+        }.onFailure {
+            Log.w(TAG, "Failed to open $name via ${ai.packageName}/${ai.name}", it)
+        }.getOrDefault(false)
+    }
+
+    fun openAccessibilitySettings() {
+        if (launchImplicitNonStub("ACTION_ACCESSIBILITY_SETTINGS", Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))) {
+            return
+        }
+        val explicitCandidates = listOf(
+            Triple("TvSettings.system.AccessibilityActivity", "com.android.tv.settings", "com.android.tv.settings.system.AccessibilityActivity"),
+            Triple("TvSettings.oemlink.AccessibilitySettingsActivity", "com.android.tv.settings", "com.android.tv.settings.oemlink.AccessibilitySettingsActivity"),
+            Triple("TvSettings.accessibility.AccessibilityActivity", "com.android.tv.settings", "com.android.tv.settings.accessibility.AccessibilityActivity"),
+            Triple("TvSettings.device.accessibility.AccessibilityActivity", "com.android.tv.settings", "com.android.tv.settings.device.accessibility.AccessibilityActivity"),
+        )
+        for ((name, pkg, cls) in explicitCandidates) {
+            if (launchExplicitComponent(name, pkg, cls)) return
+        }
+        val settingsPackages = LinkedHashSet<String>()
+        for (info in queryIntentActivitiesCompat(Intent(Settings.ACTION_SETTINGS), PackageManager.MATCH_DEFAULT_ONLY)) {
+            val ai = info.activityInfo ?: continue
+            if (!DefaultLauncherPolicy.isFrameworkStub(ai.packageName, ai.name)) {
+                settingsPackages.add(ai.packageName)
+            }
+        }
+        settingsPackages.add("com.android.tv.settings")
+        for (pkg in settingsPackages) {
+            val picked = DefaultLauncherPolicy.pickAccessibilityActivity(getActivitiesCompat(pkg)) ?: continue
+            if (launchExplicitComponent("DynamicAccessibility($pkg)", picked.packageName, picked.className)) return
+        }
+        if (launchImplicitNonStub("ACTION_SETTINGS", Intent(Settings.ACTION_SETTINGS))) {
+            return
+        }
+        runCatching {
+            context.startActivity(Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            Log.i(TAG, "Opened Accessibility fallback via raw ACTION_SETTINGS")
+        }.onFailure {
+            Log.w(TAG, "Failed to open Accessibility fallback via raw ACTION_SETTINGS", it)
         }
     }
 
@@ -259,18 +398,20 @@ class AppCatalog(
         val candidates = listOf(
             "ACTION_HOME_SETTINGS" to Intent(Settings.ACTION_HOME_SETTINGS),
             "ACTION_MANAGE_DEFAULT_APPS_SETTINGS" to Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS),
+            "ACTION_APPLICATION_DETAILS_SETTINGS(self)" to Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.parse("package:${context.packageName}"),
+            ),
             "ACTION_SETTINGS" to Intent(Settings.ACTION_SETTINGS),
         )
         for ((name, intent) in candidates) {
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            val launched = runCatching {
-                context.startActivity(intent)
-                Log.i(TAG, "Opened default launcher settings via $name")
-                true
-            }.onFailure {
-                Log.w(TAG, "Failed to open $name", it)
-            }.getOrDefault(false)
-            if (launched) return
+            if (launchImplicitNonStub(name, intent)) return
+        }
+        runCatching {
+            context.startActivity(Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            Log.i(TAG, "Opened default launcher fallback via raw ACTION_SETTINGS")
+        }.onFailure {
+            Log.w(TAG, "Failed to open default launcher fallback via raw ACTION_SETTINGS", it)
         }
     }
 

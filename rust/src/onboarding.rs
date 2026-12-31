@@ -1,8 +1,9 @@
 use crate::engine::{
-    CANVAS_H, CANVAS_W, KEYCODE_BACK, KEYCODE_DPAD_DOWN, KEYCODE_DPAD_LEFT, KEYCODE_DPAD_RIGHT,
-    KEYCODE_DPAD_UP, KEY_BACK, KEY_BUMP, KEY_CLICK, KEY_DEFAULT_LAUNCHER, KEY_HANDLED,
-    KEY_INSTALL_AERIAL_VIEWS, KEY_PUSH, KEY_SELECT_WALLPAPER_AERIAL, KEY_SELECT_WALLPAPER_STATIC,
-    KEY_TICK_SMALL, WALLPAPER_AERIAL, WALLPAPER_STATIC,
+    CANVAS_H, CANVAS_W, DEFAULT_LAUNCHER_ACCESSIBILITY, DEFAULT_LAUNCHER_NONE,
+    DEFAULT_LAUNCHER_SYSTEM, KEYCODE_BACK, KEYCODE_DPAD_DOWN, KEYCODE_DPAD_LEFT,
+    KEYCODE_DPAD_RIGHT, KEYCODE_DPAD_UP, KEY_BACK, KEY_BUMP, KEY_CLICK, KEY_DEFAULT_LAUNCHER,
+    KEY_HANDLED, KEY_INSTALL_AERIAL_VIEWS, KEY_PUSH, KEY_SELECT_WALLPAPER_AERIAL,
+    KEY_SELECT_WALLPAPER_STATIC, KEY_TICK_SMALL, WALLPAPER_AERIAL, WALLPAPER_STATIC,
 };
 use crate::math::Spring;
 use crate::renderer::{GlassParams, Renderer, SdfCardParams};
@@ -64,8 +65,8 @@ pub(crate) struct OnboardingDrawData {
     pub s1_dips: [f32; 2],
     pub s2_lits: [f32; 5],
     pub s2_dips: [f32; 5],
-    pub is_default_launcher: bool,
-    pub uses_accessibility_override: bool,
+    pub default_launcher_mode: i32,
+    pub uses_accessibility_fallback: bool,
     pub wallpaper_source: i32,
     pub aerial_installed: bool,
     pub static_pack_count: i32,
@@ -412,8 +413,8 @@ impl OnboardingState {
 
     pub fn draw_data(
         &self,
-        is_default_launcher: bool,
-        uses_accessibility_override: bool,
+        default_launcher_mode: i32,
+        uses_accessibility_fallback: bool,
         wallpaper_source: i32,
         aerial_installed: bool,
         static_pack_count: i32,
@@ -426,8 +427,8 @@ impl OnboardingState {
             s1_dips: std::array::from_fn(|i| self.s1_dip[i].value),
             s2_lits: std::array::from_fn(|i| self.s2_lit[i].value),
             s2_dips: std::array::from_fn(|i| self.s2_dip[i].value),
-            is_default_launcher,
-            uses_accessibility_override,
+            default_launcher_mode,
+            uses_accessibility_fallback,
             wallpaper_source,
             aerial_installed,
             static_pack_count,
@@ -558,12 +559,20 @@ pub(crate) unsafe fn draw_onboarding(
             1.0,
         );
 
-        let sub_text = if d.is_default_launcher {
-            "Z-Launcher ya está listo para abrirse al pulsar el botón Home del mando. Pulsa Continuar para ver las fuentes de fondo."
-        } else if d.uses_accessibility_override {
-            "En Google TV y Android TV el botón Home se redirige con un servicio ligero de accesibilidad, sin leer tu pantalla."
-        } else {
-            "Configura Z-Launcher como pantalla de inicio predeterminada para abrirlo directamente al encender tu TV o pulsar Home."
+        let is_default_launcher = d.default_launcher_mode != DEFAULT_LAUNCHER_NONE;
+        let sub_text = match d.default_launcher_mode {
+            DEFAULT_LAUNCHER_SYSTEM => {
+                "Z-Launcher ya es tu pantalla de inicio del sistema. Pulsa Continuar para elegir los fondos de pantalla."
+            }
+            DEFAULT_LAUNCHER_ACCESSIBILITY => {
+                "Z-Launcher ya está activo vía Accesibilidad al pulsar Home. Pulsa Continuar para elegir los fondos."
+            }
+            _ if d.uses_accessibility_fallback => {
+                "Tu TV bloquea el selector de inicio. Activa accesibilidad para redirigir el botón Home sin leer tu pantalla."
+            }
+            _ => {
+                "Configura Z-Launcher como pantalla de inicio predeterminada para abrirlo al encender tu TV o pulsar Home."
+            }
         };
         let sub_lines = r.atlas.wrap_lines(fonts, FontWeight::Medium, 13.5, r.scale, sub_text, ONB_INNER_W, 2);
         let sub_base_y = my + (76.0 + TextAtlas::ascent_dp(fonts, FontWeight::Medium, 13.5) * 0.85) * scale;
@@ -629,10 +638,10 @@ pub(crate) unsafe fn draw_onboarding(
             0.0,
         );
 
-        let (status_label, status_tone) = if d.is_default_launcher {
-            ("✓ Activado", BadgeTone::Green)
-        } else {
-            ("Pendiente", BadgeTone::Amber)
+        let (status_label, status_tone) = match d.default_launcher_mode {
+            DEFAULT_LAUNCHER_SYSTEM => ("✓ Sistema", BadgeTone::Green),
+            DEFAULT_LAUNCHER_ACCESSIBILITY => ("✓ Accesibilidad", BadgeTone::Green),
+            _ => ("Pendiente", BadgeTone::Amber),
         };
         draw_badge_right(
             r,
@@ -651,30 +660,33 @@ pub(crate) unsafe fn draw_onboarding(
             [1.0, 1.0, 1.0, 0.10 * s1_a],
         );
 
-        let steps: [&str; 3] = if d.is_default_launcher {
-            [
-                "✓ El botón Home del mando ya abre Z-Launcher.",
+        let steps: [&str; 3] = match d.default_launcher_mode {
+            DEFAULT_LAUNCHER_SYSTEM => [
+                "✓ El botón Home del mando ya abre Z-Launcher de forma nativa.",
                 "Puedes cambiar este ajuste cuando quieras en el Centro de Control.",
                 "Pulsa Continuar para revisar los fondos de pantalla.",
-            ]
-        } else if d.uses_accessibility_override {
-            [
+            ],
+            DEFAULT_LAUNCHER_ACCESSIBILITY => [
+                "✓ El botón Home del mando ya abre Z-Launcher vía Accesibilidad.",
+                "Puedes cambiar este ajuste cuando quieras en el Centro de Control.",
+                "Pulsa Continuar para revisar los fondos de pantalla.",
+            ],
+            _ if d.uses_accessibility_fallback => [
                 "1. Pulsa Configurar ahora para abrir Ajustes de Accesibilidad.",
                 "2. Activa \"Z-Launcher (Botón Home)\" en Servicios instalados.",
                 "3. Vuelve con Atrás o pulsa Home: se detectará al instante.",
-            ]
-        } else {
-            [
-                "1. Pulsa Configurar ahora para abrir el selector de inicio.",
-                "2. Elige Z-Launcher como aplicación de inicio predeterminada.",
-                "3. Vuelve aquí y verás el estado actualizado en verde.",
-            ]
+            ],
+            _ => [
+                "1. Pulsa Configurar ahora para abrir el selector del sistema.",
+                "2. Elige Z-Launcher y pulsa Establecer como predeterminada.",
+                "3. Si tu TV no muestra el selector, se abrirá Accesibilidad.",
+            ],
         };
         let line_start_y = card_y + (68.0 + TextAtlas::ascent_dp(fonts, FontWeight::Medium, 12.5) * 0.85) * scale;
         for (idx, raw) in steps.iter().enumerate() {
             let text = r.atlas.ellipsize(fonts, FontWeight::Medium, 12.5, r.scale, raw, inner_w);
-            let line_alpha = if d.is_default_launcher && idx == 0 { 0.94 } else { 0.82 };
-            let line_c = if d.is_default_launcher && idx == 0 {
+            let line_alpha = if is_default_launcher && idx == 0 { 0.94 } else { 0.82 };
+            let line_c = if is_default_launcher && idx == 0 {
                 [0.62, 0.96, 0.74, line_alpha * s1_a]
             } else {
                 [1.0, 1.0, 1.0, line_alpha * s1_a]
@@ -695,7 +707,7 @@ pub(crate) unsafe fn draw_onboarding(
         }
 
         // Step 1 action buttons.
-        if d.is_default_launcher {
+        if is_default_launcher {
             let bw = 260.0;
             let bx = mx + ((ONB_W - bw) * 0.5 + dx) * scale;
             draw_button(

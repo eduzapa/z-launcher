@@ -44,8 +44,8 @@ const CC_W: f32 = 280.0;
 const CC_H: f32 = 504.0;
 const CC_RADIUS: f32 = 28.0;
 const CC_MAX_ITEMS: usize = 8;
-const CC_SUB_MAX_ITEMS: usize = 3;
-const PICKER_MAX_ITEMS: usize = 4;
+const CC_SUB_MAX_ITEMS: usize = 4;
+const PICKER_MAX_ITEMS: usize = 5;
 const POP_W: f32 = 264.0;
 
 const MENU_W: f32 = 310.0;
@@ -98,6 +98,7 @@ pub const KEY_PUSH: i32 = 20;
 pub const KEY_BUMP: i32 = 21;
 pub const KEY_ONBOARDING_COMPLETE: i32 = 22;
 pub const KEY_OPEN_ACCESSIBILITY: i32 = 23;
+pub const KEY_TOGGLE_SCREENSAVER: i32 = 24;
 
 pub const ACCESSIBILITY_OFF: i32 = 0;
 pub const ACCESSIBILITY_ACTIVE: i32 = 1;
@@ -137,12 +138,14 @@ enum WallpaperSubItem {
     InstallAerialViews,
     NextWallpaper,
     Rotation,
+    Screensaver,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PickerKind {
     WallpaperSource,
     Rotation,
+    Screensaver,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,6 +159,14 @@ enum Mode {
     MoveDock,
     MoveGrid,
     Onboarding,
+    Screensaver,
+}
+
+fn normalize_screensaver_delay(sec: i32) -> i32 {
+    match sec {
+        0 | 15 | 30 | 60 | 120 => sec,
+        _ => 30,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -283,6 +294,9 @@ struct SharedState {
     glow_mode: i32,
     sounds_enabled: bool,
     aerial_interval_min: i32,
+    screensaver_delay_sec: i32,
+    idle_secs: f32,
+    screensaver_hide: Spring,
     aerial_installed: bool,
     wallpaper_source: i32,
     wallpaper_status: String,
@@ -364,6 +378,9 @@ impl SharedState {
             glow_mode: 0,
             sounds_enabled: true,
             aerial_interval_min: 5,
+            screensaver_delay_sec: 30,
+            idle_secs: 0.0,
+            screensaver_hide: Spring::new(0.0, 22.0, 9.8),
             aerial_installed: true,
             wallpaper_source: WALLPAPER_AERIAL,
             wallpaper_status: "Aerial Views".to_string(),
@@ -414,6 +431,7 @@ impl SharedState {
                 WallpaperSubItem::Source,
                 WallpaperSubItem::NextWallpaper,
                 WallpaperSubItem::Rotation,
+                WallpaperSubItem::Screensaver,
             ]
         }
     }
@@ -422,6 +440,7 @@ impl SharedState {
         match self.picker_kind {
             PickerKind::WallpaperSource => 2,
             PickerKind::Rotation => 4,
+            PickerKind::Screensaver => 5,
         }
     }
 
@@ -458,6 +477,7 @@ impl SharedState {
             }
             Mode::ContextMenu => 0.0,
             Mode::Onboarding => self.onboarding.focus_pan(),
+            Mode::Screensaver => 0.0,
         }
     }
 
@@ -467,7 +487,25 @@ impl SharedState {
             Mode::ContextMenu => self.menu_origin,
             Mode::MoveDock => Mode::Dock,
             Mode::MoveGrid => Mode::Grid,
+            Mode::Screensaver => Mode::Dock,
             other => other,
+        }
+    }
+
+    fn advance_idle(&mut self, dt: f32) {
+        if self.mode == Mode::Dock
+            && self.screensaver_delay_sec > 0
+            && self.press_down_mode.is_none()
+            && !self.dock.is_empty()
+        {
+            self.idle_secs += dt;
+            if self.idle_secs >= self.screensaver_delay_sec as f32 {
+                self.idle_secs = 0.0;
+                self.mode = Mode::Screensaver;
+                self.update_focus_targets();
+            }
+        } else {
+            self.idle_secs = 0.0;
         }
     }
 
@@ -494,6 +532,15 @@ impl SharedState {
             self.menu_open.stiffness = 380.0;
             self.menu_open.damping = 38.0;
             self.menu_open.target = 0.0;
+        }
+        if self.mode == Mode::Screensaver {
+            self.screensaver_hide.stiffness = 22.0;
+            self.screensaver_hide.damping = 9.8;
+            self.screensaver_hide.target = 1.0;
+        } else {
+            self.screensaver_hide.stiffness = 210.0;
+            self.screensaver_hide.damping = 29.5;
+            self.screensaver_hide.target = 0.0;
         }
 
         let dock_focused = self.mode == Mode::Dock || self.mode == Mode::MoveDock;
@@ -846,11 +893,19 @@ impl Engine {
         }
     }
 
-    pub fn set_prefs(&self, glow_mode: i32, sounds_enabled: bool, aerial_interval_min: i32) {
+    pub fn set_prefs(
+        &self,
+        glow_mode: i32,
+        sounds_enabled: bool,
+        aerial_interval_min: i32,
+        screensaver_delay_sec: i32,
+    ) {
         if let Ok(mut s) = self.state.lock() {
             s.glow_mode = glow_mode.clamp(0, 2);
             s.sounds_enabled = sounds_enabled;
             s.aerial_interval_min = aerial_interval_min;
+            s.screensaver_delay_sec = normalize_screensaver_delay(screensaver_delay_sec);
+            s.idle_secs = 0.0;
         }
     }
 
@@ -869,7 +924,7 @@ impl Engine {
                 if !installed
                     && s.wallpaper_source == WALLPAPER_AERIAL
                     && s.mode == Mode::ControlCenterPicker
-                    && s.picker_kind == PickerKind::Rotation
+                    && matches!(s.picker_kind, PickerKind::Rotation | PickerKind::Screensaver)
                 {
                     s.mode = Mode::ControlCenter;
                 }
@@ -893,6 +948,7 @@ impl Engine {
         if let Ok(mut s) = self.state.lock() {
             if active {
                 s.mode = Mode::Onboarding;
+                s.idle_secs = 0.0;
                 let is_sys = s.is_system_default;
                 let is_acc = s.accessibility_state == ACCESSIBILITY_ACTIVE;
                 s.onboarding.activate(is_sys, is_acc);
@@ -965,6 +1021,10 @@ impl Engine {
 
     pub fn get_aerial_interval_min(&self) -> i32 {
         self.state.lock().map(|s| s.aerial_interval_min).unwrap_or(5)
+    }
+
+    pub fn get_screensaver_delay_sec(&self) -> i32 {
+        self.state.lock().map(|s| s.screensaver_delay_sec).unwrap_or(30)
     }
 
     pub fn get_focus_pan(&self) -> f32 {
@@ -1105,7 +1165,7 @@ impl Engine {
                 .and_then(|pkg| s.hidden.iter().position(|t| t.package_name == pkg))
                 .unwrap_or(0);
 
-            if dock_len == 0 && !s.grid.is_empty() && s.mode == Mode::Dock {
+            if dock_len == 0 && !s.grid.is_empty() && matches!(s.mode, Mode::Dock | Mode::Screensaver) {
                 s.mode = Mode::Grid;
             }
             if hidden_len == 0 && s.mode == Mode::Hidden {
@@ -1185,6 +1245,13 @@ impl Engine {
             }
             if mode_changed {
                 s.backdrop_filter.reset();
+                if new_mode == WALLPAPER_AERIAL
+                    && !s.aerial_installed
+                    && s.mode == Mode::ControlCenterPicker
+                    && matches!(s.picker_kind, PickerKind::Rotation | PickerKind::Screensaver)
+                {
+                    s.mode = Mode::ControlCenter;
+                }
                 if s.cc_page == ControlCenterPage::Wallpaper {
                     s.cc_sub_idx = if new_mode == WALLPAPER_AERIAL && !s.aerial_installed {
                         1
@@ -1285,6 +1352,7 @@ impl Engine {
 
     pub fn on_home_pressed(&self) {
         if let Ok(mut s) = self.state.lock() {
+            s.idle_secs = 0.0;
             s.press_down_mode = None;
             s.long_pressed = false;
             if s.mode == Mode::Onboarding {
@@ -1308,6 +1376,18 @@ impl Engine {
         }
     }
 
+    pub fn on_resume(&self) {
+        if let Ok(mut s) = self.state.lock() {
+            s.idle_secs = 0.0;
+            if s.mode == Mode::Screensaver {
+                s.mode = if s.dock.is_empty() { Mode::Grid } else { Mode::Dock };
+                s.press_down_mode = None;
+                s.long_pressed = false;
+                s.update_focus_targets();
+            }
+        }
+    }
+
     pub fn trim_memory(&self) {
         if let Ok(mut s) = self.state.lock() {
             s.trim_requested = true;
@@ -1322,6 +1402,61 @@ impl Engine {
         let Ok(mut s) = self.state.lock() else {
             return KEY_UNHANDLED;
         };
+
+        if s.mode == Mode::Screensaver {
+            if action == ACTION_DOWN {
+                return match key_code {
+                    KEYCODE_DPAD_RIGHT | KEYCODE_MEDIA_NEXT => {
+                        if repeat_count == 0 {
+                            KEY_NEXT_AERIAL
+                        } else {
+                            KEY_HANDLED
+                        }
+                    }
+                    KEYCODE_DPAD_CENTER
+                    | KEYCODE_ENTER
+                    | KEYCODE_NUMPAD_ENTER
+                    | KEYCODE_DPAD_UP
+                    | KEYCODE_DPAD_DOWN
+                    | KEYCODE_DPAD_LEFT
+                    | KEYCODE_BACK
+                    | KEYCODE_MENU => {
+                        if repeat_count == 0 {
+                            s.mode = if s.dock.is_empty() { Mode::Grid } else { Mode::Dock };
+                            s.idle_secs = 0.0;
+                            s.press_down_mode = None;
+                            s.long_pressed = false;
+                            s.update_focus_targets();
+                            KEY_TICK_SMALL
+                        } else {
+                            KEY_HANDLED
+                        }
+                    }
+                    _ => KEY_UNHANDLED,
+                };
+            } else if action == ACTION_UP && is_select {
+                s.press_down_mode = None;
+                s.long_pressed = false;
+                return KEY_HANDLED;
+            } else {
+                return KEY_UNHANDLED;
+            }
+        }
+
+        let is_interactive_key = is_select
+            || matches!(
+                key_code,
+                KEYCODE_DPAD_UP
+                    | KEYCODE_DPAD_DOWN
+                    | KEYCODE_DPAD_LEFT
+                    | KEYCODE_DPAD_RIGHT
+                    | KEYCODE_BACK
+                    | KEYCODE_MENU
+                    | KEYCODE_MEDIA_NEXT
+            );
+        if is_interactive_key && (action == ACTION_DOWN || action == ACTION_UP) {
+            s.idle_secs = 0.0;
+        }
 
         if action == ACTION_DOWN {
             if is_select {
@@ -1375,7 +1510,7 @@ impl Engine {
                         Mode::Onboarding => {
                             s.onboarding.on_press_down();
                         }
-                        Mode::MoveDock | Mode::MoveGrid => {}
+                        Mode::MoveDock | Mode::MoveGrid | Mode::Screensaver => {}
                     }
                 } else if is_long_press
                     && !s.long_pressed
@@ -1423,7 +1558,7 @@ impl Engine {
                                 s.mode = Mode::ControlCenter;
                                 KEY_PUSH
                             }
-                            Mode::MoveDock | Mode::MoveGrid | Mode::Onboarding => return KEY_HANDLED,
+                            Mode::MoveDock | Mode::MoveGrid | Mode::Onboarding | Mode::Screensaver => return KEY_HANDLED,
                         };
                         s.update_focus_targets();
                         return sound;
@@ -1494,6 +1629,17 @@ impl Engine {
                             s.dock_idx = (s.grid_idx % COLS).min(s.dock.len() - 1);
                             s.update_focus_targets();
                             return KEY_BACK;
+                        }
+                        Mode::Dock => {
+                            if repeat_count == 0 {
+                                s.mode = Mode::Screensaver;
+                                s.idle_secs = 0.0;
+                                s.press_down_mode = None;
+                                s.long_pressed = false;
+                                s.update_focus_targets();
+                                return KEY_BACK;
+                            }
+                            return KEY_HANDLED;
                         }
                         _ => return KEY_HANDLED,
                     }
@@ -1999,6 +2145,7 @@ impl Engine {
                     }
                 }
                 Mode::Hidden => KEY_BUMP,
+                Mode::Screensaver => KEY_HANDLED,
                 Mode::MoveDock => {
                     s.mode = Mode::Dock;
                     s.update_focus_targets();
@@ -2052,6 +2199,24 @@ impl Engine {
                             KEY_TOGGLE_ROTATION
                         }
                     }
+                    PickerKind::Screensaver => {
+                        let chosen_sec = match s.picker_idx {
+                            0 => 15,
+                            1 => 30,
+                            2 => 60,
+                            3 => 120,
+                            _ => 0,
+                        };
+                        s.mode = Mode::ControlCenter;
+                        s.idle_secs = 0.0;
+                        s.update_focus_targets();
+                        if chosen_sec == s.screensaver_delay_sec {
+                            KEY_CLICK
+                        } else {
+                            s.screensaver_delay_sec = chosen_sec;
+                            KEY_TOGGLE_SCREENSAVER
+                        }
+                    }
                 },
                 Mode::ControlCenter if s.cc_page == ControlCenterPage::Wallpaper => {
                     let drawer_y = if s.cc_items().len() > 7 { 12.0 } else { CC_Y };
@@ -2083,6 +2248,29 @@ impl Engine {
                                 _ => 3,
                             };
                             s.picker_kind = PickerKind::Rotation;
+                            s.picker_idx = initial_idx;
+                            s.picker_anchor_y = drawer_y + 98.0 + s.cc_sub_idx as f32 * (52.0 + 8.0);
+                            for i in 0..PICKER_MAX_ITEMS {
+                                s.picker_lit[i].snap(if i == initial_idx { 1.0 } else { 0.0 });
+                                s.picker_dip[i].snap(1.0);
+                            }
+                            if s.picker_open.value < 0.01 {
+                                s.picker_open.snap(0.0);
+                                s.picker_open.velocity = 1.4;
+                            }
+                            s.mode = Mode::ControlCenterPicker;
+                            s.update_focus_targets();
+                            KEY_PUSH
+                        }
+                        Some(WallpaperSubItem::Screensaver) => {
+                            let initial_idx = match s.screensaver_delay_sec {
+                                15 => 0,
+                                30 => 1,
+                                60 => 2,
+                                120 => 3,
+                                _ => 4,
+                            };
+                            s.picker_kind = PickerKind::Screensaver;
                             s.picker_idx = initial_idx;
                             s.picker_anchor_y = drawer_y + 98.0 + s.cc_sub_idx as f32 * (52.0 + 8.0);
                             for i in 0..PICKER_MAX_ITEMS {
@@ -2179,6 +2367,8 @@ impl Engine {
                 s.move_time += dt;
             }
 
+            s.advance_idle(dt);
+
             s.dock_scroll.step(dt);
             s.home_scroll.step(dt);
             s.hidden_scroll.step(dt);
@@ -2187,6 +2377,7 @@ impl Engine {
             s.cc_subpage_anim.step(dt);
             s.picker_open.step(dt);
             s.menu_open.step(dt);
+            s.screensaver_hide.step(dt);
             s.onboarding.step_springs(dt);
             s.dock_tint.step(dt);
             s.wallpaper_alpha.step(dt);
@@ -2295,6 +2486,11 @@ impl Engine {
             let onb_raw = s.onboarding.open.value;
             let onb_alpha = onb_raw.clamp(0.0, 1.0);
             let home_vis = (1.0 - onb_alpha * 1.35).clamp(0.0, 1.0);
+            let ss_hide = s.screensaver_hide.value.clamp(0.0, 1.0);
+            let ss_sheet_alpha = (1.0 - ss_hide * 1.08).clamp(0.0, 1.0);
+            let ss_pill_alpha = (1.0 - ss_hide * 1.35).clamp(0.0, 1.0);
+            let ss_offset_y = ss_hide * 52.0;
+            let ss_pill_offset_y = -ss_hide * 10.0;
             let wallpaper_alpha = s.wallpaper_alpha.value.clamp(0.0, 1.0);
 
             let dock_tint = s.dock_tint.value;
@@ -2306,6 +2502,7 @@ impl Engine {
             let glow_mode = s.glow_mode;
             let sounds_enabled = s.sounds_enabled;
             let aerial_interval_min = s.aerial_interval_min;
+            let screensaver_delay_sec = s.screensaver_delay_sec;
             let aerial_installed = s.aerial_installed;
             let wallpaper_source = s.wallpaper_source;
             let wallpaper_status = s.wallpaper_status.clone();
@@ -2406,9 +2603,9 @@ impl Engine {
             // 3. Unified tvOS 27 Home Sheet: Liquid Glass Dock + 6-column App Grid on one canvas.
             let moving_dock = mode == Mode::MoveDock;
             let moving_grid = mode == Mode::MoveGrid;
-            let sheet_alpha = ((1.0 - hidden_open * 1.4) * home_vis).clamp(0.0, 1.0);
+            let sheet_alpha = ((1.0 - hidden_open * 1.4) * home_vis * ss_sheet_alpha).clamp(0.0, 1.0);
             if sheet_alpha > 0.005 && hidden_open < 0.995 {
-                let dock_y = DOCK_REST_Y - home_scroll;
+                let dock_y = DOCK_REST_Y - home_scroll + ss_offset_y;
                 let content_w = if dock_tiles.is_empty() {
                     0.0
                 } else {
@@ -2445,7 +2642,7 @@ impl Engine {
                         s.fonts.as_ref(),
                         &grid_tiles,
                         grid_idx,
-                        ROW1_BASE_Y,
+                        ROW1_BASE_Y + ss_offset_y,
                         GRID_ROW_PITCH,
                         home_scroll,
                         grid_row_alpha,
@@ -2516,6 +2713,7 @@ impl Engine {
                 * (1.0 - cc_open * 1.8)
                 * (1.0 - hidden_open * 1.8)
                 * home_vis
+                * ss_pill_alpha
                 * if moving_dock { 0.0 } else { 1.0 })
             .clamp(0.0, 1.0);
             if pill_alpha > 0.005 {
@@ -2531,7 +2729,7 @@ impl Engine {
                     let pw = tw + 26.0 + dot_extra;
                     let ph = 26.0;
                     let px = CANVAS_W - 28.0 - pw;
-                    let py = 20.0;
+                    let py = 20.0 + ss_pill_offset_y;
                     r.draw_glass(&GlassParams {
                         rect: [px, py, pw, ph],
                         radius: 13.0,
@@ -2714,6 +2912,13 @@ impl Engine {
                         30 => "Cada 30 min",
                         0 => "Manual",
                         _ => "Cada 5 min",
+                    };
+                    let ss_sub = match screensaver_delay_sec {
+                        15 => "Tras 15 s",
+                        30 => "Tras 30 s",
+                        60 => "Tras 1 min",
+                        120 => "Tras 2 min",
+                        _ => "Solo manual",
                     };
                     let source_sub = if is_static {
                         if wallpaper_status.is_empty() { "Static Pack" } else { wallpaper_status.as_str() }
@@ -3038,6 +3243,7 @@ impl Engine {
                                     false,
                                 ),
                                 WallpaperSubItem::Rotation => ("Rotación automática", rot_sub, Some("⌄"), false),
+                                WallpaperSubItem::Screensaver => ("Salvapantallas", ss_sub, Some("⌄"), false),
                             };
                             let lit = cc_sub_lits[i].clamp(0.0, 1.0);
                             let bg_focus = lit * (1.0 - 0.78 * picker_dim);
@@ -3210,11 +3416,10 @@ impl Engine {
                 let p_alpha = picker_raw.clamp(0.0, 1.0);
                 let p_scale = (0.88 + 0.12 * picker_raw).max(0.5);
 
-                let is_source = picker_kind == PickerKind::WallpaperSource;
-                let (count, row_h, row_gap): (usize, f32, f32) = if is_source {
-                    (2, 52.0, 6.0)
-                } else {
-                    (4, 38.0, 4.0)
+                let (count, row_h, row_gap): (usize, f32, f32) = match picker_kind {
+                    PickerKind::WallpaperSource => (2, 52.0, 6.0),
+                    PickerKind::Rotation => (4, 38.0, 4.0),
+                    PickerKind::Screensaver => (5, 38.0, 4.0),
                 };
                 let header_h = 36.0;
                 let pad_bot = 12.0;
@@ -3245,7 +3450,11 @@ impl Engine {
                 });
 
                 if let Some(fonts) = s.fonts.as_ref() {
-                    let hdr = if is_source { "Fuente de fondo" } else { "Rotación automática" };
+                    let hdr = match picker_kind {
+                        PickerKind::WallpaperSource => "Fuente de fondo",
+                        PickerKind::Rotation => "Rotación automática",
+                        PickerKind::Screensaver => "Salvapantallas",
+                    };
                     r.draw_text(
                         fonts,
                         FontWeight::Medium,
@@ -3271,27 +3480,35 @@ impl Engine {
                     };
                     let item_w = POP_W - 24.0;
                     for i in 0..count {
-                        let (raw_title, raw_sub, is_selected): (&str, Option<&str>, bool) = if is_source {
-                            if i == 0 {
-                                (
-                                    "Aerial Views",
-                                    Some(if aerial_installed {
-                                        "Vídeos 4K en movimiento"
-                                    } else {
-                                        "No instalada · Requiere app"
-                                    }),
-                                    !is_static,
-                                )
-                            } else {
-                                ("Static Pack", Some(static_desc.as_str()), is_static)
+                        let (raw_title, raw_sub, is_selected): (&str, Option<&str>, bool) = match picker_kind {
+                            PickerKind::WallpaperSource => {
+                                if i == 0 {
+                                    (
+                                        "Aerial Views",
+                                        Some(if aerial_installed {
+                                            "Vídeos 4K en movimiento"
+                                        } else {
+                                            "No instalada · Requiere app"
+                                        }),
+                                        !is_static,
+                                    )
+                                } else {
+                                    ("Static Pack", Some(static_desc.as_str()), is_static)
+                                }
                             }
-                        } else {
-                            match i {
+                            PickerKind::Rotation => match i {
                                 0 => ("Cada 5 min", None, aerial_interval_min == 5),
                                 1 => ("Cada 15 min", None, aerial_interval_min == 15),
                                 2 => ("Cada 30 min", None, aerial_interval_min == 30),
                                 _ => ("Manual", None, aerial_interval_min == 0),
-                            }
+                            },
+                            PickerKind::Screensaver => match i {
+                                0 => ("Tras 15 s", None, screensaver_delay_sec == 15),
+                                1 => ("Tras 30 s", None, screensaver_delay_sec == 30),
+                                2 => ("Tras 1 min", None, screensaver_delay_sec == 60),
+                                3 => ("Tras 2 min", None, screensaver_delay_sec == 120),
+                                _ => ("Solo manual", None, screensaver_delay_sec == 0),
+                            },
                         };
 
                         let lit = picker_lits[i].clamp(0.0, 1.0);
@@ -3769,5 +3986,240 @@ mod wallpaper_tests {
         let s = engine.state.lock().unwrap();
         assert!(!s.video_rendering);
         assert_eq!(s.wallpaper_alpha.value, 1.0);
+    }
+}
+
+#[cfg(test)]
+mod screensaver_tests {
+    use super::*;
+
+    fn engine_with_apps() -> Engine {
+        let engine = Engine::new();
+        engine.set_apps(
+            vec!["com.example.one".to_string(), "com.example.two".to_string()],
+            vec!["One".to_string(), "Two".to_string()],
+            vec!["com.example.grid".to_string()],
+            vec!["Grid".to_string()],
+            vec![],
+            vec![],
+        );
+        engine
+    }
+
+    #[test]
+    fn back_on_dock_enters_screensaver_only_on_initial_press() {
+        let engine = engine_with_apps();
+        let repeated = engine.on_key_event(KEYCODE_BACK, ACTION_DOWN, 1, false);
+        assert_eq!(repeated, KEY_HANDLED);
+        assert_eq!(engine.state.lock().unwrap().mode, Mode::Dock);
+
+        let initial = engine.on_key_event(KEYCODE_BACK, ACTION_DOWN, 0, false);
+        assert_eq!(initial, KEY_BACK);
+        let s = engine.state.lock().unwrap();
+        assert_eq!(s.mode, Mode::Screensaver);
+        assert_eq!(s.screensaver_hide.target, 1.0);
+    }
+
+    #[test]
+    fn auto_idle_respects_mode_delay_press_and_interactive_resets() {
+        let engine = engine_with_apps();
+        engine.set_prefs(0, true, 5, 15);
+
+        // Disabled when delay is 0.
+        {
+            let mut s = engine.state.lock().unwrap();
+            s.screensaver_delay_sec = 0;
+            s.advance_idle(100.0);
+            assert_eq!(s.mode, Mode::Dock);
+            s.screensaver_delay_sec = 15;
+        }
+
+        // Does not trigger in Grid, ControlCenter, or Onboarding.
+        for blocked_mode in [Mode::Grid, Mode::ControlCenter, Mode::Onboarding] {
+            let mut s = engine.state.lock().unwrap();
+            s.mode = blocked_mode;
+            s.advance_idle(30.0);
+            assert_eq!(s.mode, blocked_mode);
+            assert_eq!(s.idle_secs, 0.0);
+        }
+
+        // Does not trigger while a select press is held.
+        {
+            let mut s = engine.state.lock().unwrap();
+            s.mode = Mode::Dock;
+            s.press_down_mode = Some(Mode::Dock);
+            s.advance_idle(30.0);
+            assert_eq!(s.mode, Mode::Dock);
+            assert_eq!(s.idle_secs, 0.0);
+            s.press_down_mode = None;
+        }
+
+        // Interactive key press resets idle timer; unhandled hardware key does not.
+        {
+            let mut s = engine.state.lock().unwrap();
+            s.advance_idle(10.0);
+            assert!((s.idle_secs - 10.0).abs() < 1e-4);
+        }
+        assert_eq!(engine.on_key_event(24, ACTION_DOWN, 0, false), KEY_UNHANDLED);
+        assert!((engine.state.lock().unwrap().idle_secs - 10.0).abs() < 1e-4);
+
+        assert_eq!(engine.on_key_event(KEYCODE_DPAD_RIGHT, ACTION_DOWN, 0, false), KEY_TICK);
+        assert_eq!(engine.state.lock().unwrap().idle_secs, 0.0);
+
+        // Triggers once idle reaches screensaver_delay_sec.
+        {
+            let mut s = engine.state.lock().unwrap();
+            s.advance_idle(14.9);
+            assert_eq!(s.mode, Mode::Dock);
+            s.advance_idle(0.2);
+            assert_eq!(s.mode, Mode::Screensaver);
+            assert_eq!(s.idle_secs, 0.0);
+        }
+    }
+
+    #[test]
+    fn keys_in_screensaver_skip_wake_or_pass_through() {
+        let engine = engine_with_apps();
+        assert_eq!(engine.on_key_event(KEYCODE_BACK, ACTION_DOWN, 0, false), KEY_BACK);
+
+        // Right & Media Next skip wallpaper without waking.
+        assert_eq!(engine.on_key_event(KEYCODE_DPAD_RIGHT, ACTION_DOWN, 0, false), KEY_NEXT_AERIAL);
+        assert_eq!(engine.state.lock().unwrap().mode, Mode::Screensaver);
+        assert_eq!(engine.on_key_event(KEYCODE_DPAD_RIGHT, ACTION_DOWN, 1, false), KEY_HANDLED);
+        assert_eq!(engine.state.lock().unwrap().mode, Mode::Screensaver);
+        assert_eq!(engine.on_key_event(KEYCODE_MEDIA_NEXT, ACTION_DOWN, 0, false), KEY_NEXT_AERIAL);
+        assert_eq!(engine.state.lock().unwrap().mode, Mode::Screensaver);
+
+        // Unhandled hardware key (e.g. VOLUME_UP=24) passes through without waking.
+        assert_eq!(engine.on_key_event(24, ACTION_DOWN, 0, false), KEY_UNHANDLED);
+        assert_eq!(engine.state.lock().unwrap().mode, Mode::Screensaver);
+
+        // OK wakes without launching an app on subsequent ACTION_UP.
+        assert_eq!(engine.on_key_event(KEYCODE_DPAD_CENTER, ACTION_DOWN, 0, false), KEY_TICK_SMALL);
+        assert_eq!(engine.state.lock().unwrap().mode, Mode::Dock);
+        assert_eq!(engine.on_key_event(KEYCODE_DPAD_CENTER, ACTION_UP, 0, false), KEY_HANDLED);
+        assert_eq!(engine.take_pending_launch(), None);
+
+        // Up/Down/Left/Back/Menu wake directly to Dock without triggering secondary navigation.
+        for key in [
+            KEYCODE_DPAD_UP,
+            KEYCODE_DPAD_DOWN,
+            KEYCODE_DPAD_LEFT,
+            KEYCODE_BACK,
+            KEYCODE_MENU,
+        ] {
+            assert_eq!(engine.on_key_event(KEYCODE_BACK, ACTION_DOWN, 0, false), KEY_BACK);
+            assert_eq!(engine.state.lock().unwrap().mode, Mode::Screensaver);
+            assert_eq!(engine.on_key_event(key, ACTION_DOWN, 0, false), KEY_TICK_SMALL);
+            assert_eq!(engine.state.lock().unwrap().mode, Mode::Dock);
+        }
+    }
+
+    #[test]
+    fn video_active_and_lifecycle_methods_handle_screensaver() {
+        let engine = engine_with_apps();
+        engine.set_aerial_installed(true);
+        engine.on_key_event(KEYCODE_BACK, ACTION_DOWN, 0, false);
+        assert!(engine.is_video_active());
+
+        engine.set_wallpaper_mode(WALLPAPER_STATIC, "Static Pack".to_string(), 8);
+        assert!(!engine.is_video_active());
+
+        engine.on_resume();
+        {
+            let s = engine.state.lock().unwrap();
+            assert_eq!(s.mode, Mode::Dock);
+            assert_eq!(s.idle_secs, 0.0);
+        }
+
+        engine.on_key_event(KEYCODE_BACK, ACTION_DOWN, 0, false);
+        assert_eq!(engine.state.lock().unwrap().mode, Mode::Screensaver);
+        engine.on_home_pressed();
+        let s = engine.state.lock().unwrap();
+        assert_eq!(s.mode, Mode::Dock);
+        assert_eq!(s.idle_secs, 0.0);
+    }
+
+    #[test]
+    fn screensaver_spring_enters_slowly_without_overshoot_and_wakes_snappily() {
+        let engine = engine_with_apps();
+        engine.on_key_event(KEYCODE_BACK, ACTION_DOWN, 0, false);
+        let mut max_val = 0.0f32;
+        {
+            let mut s = engine.state.lock().unwrap();
+            assert_eq!(s.screensaver_hide.stiffness, 22.0);
+            assert_eq!(s.screensaver_hide.damping, 9.8);
+            assert_eq!(s.screensaver_hide.target, 1.0);
+            for _ in 0..240 {
+                s.screensaver_hide.step(1.0 / 60.0);
+                max_val = max_val.max(s.screensaver_hide.value);
+            }
+            assert!(max_val <= 1.001, "overshoot detected: max_val={max_val}");
+            assert!((s.screensaver_hide.value - 1.0).abs() < 0.01);
+        }
+
+        engine.on_key_event(KEYCODE_DPAD_UP, ACTION_DOWN, 0, false);
+        {
+            let mut s = engine.state.lock().unwrap();
+            assert_eq!(s.screensaver_hide.stiffness, 210.0);
+            assert_eq!(s.screensaver_hide.damping, 29.5);
+            assert_eq!(s.screensaver_hide.target, 0.0);
+            for _ in 0..60 {
+                s.screensaver_hide.step(1.0 / 60.0);
+            }
+            assert!(s.screensaver_hide.value.abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn control_center_screensaver_picker_updates_delay_and_return_codes() {
+        let engine = engine_with_apps();
+        engine.set_aerial_installed(true);
+        assert_eq!(engine.get_screensaver_delay_sec(), 30);
+
+        {
+            let s = engine.state.lock().unwrap();
+            assert!(s.cc_sub_items().contains(&WallpaperSubItem::Screensaver));
+        }
+
+        // Verify picker opens and each index maps to expected delay.
+        let expected = [(0, 15), (1, 30), (2, 60), (3, 120), (4, 0)];
+        for (idx, sec) in expected {
+            {
+                let mut s = engine.state.lock().unwrap();
+                s.mode = Mode::ControlCenter;
+                s.cc_page = ControlCenterPage::Wallpaper;
+                s.cc_sub_idx = s
+                    .cc_sub_items()
+                    .iter()
+                    .position(|&it| it == WallpaperSubItem::Screensaver)
+                    .unwrap();
+            }
+            assert_eq!(engine.on_key_event(KEYCODE_DPAD_CENTER, ACTION_DOWN, 0, false), KEY_HANDLED);
+            assert_eq!(engine.on_key_event(KEYCODE_DPAD_CENTER, ACTION_UP, 0, false), KEY_PUSH);
+            {
+                let mut s = engine.state.lock().unwrap();
+                assert_eq!(s.mode, Mode::ControlCenterPicker);
+                assert_eq!(s.picker_kind, PickerKind::Screensaver);
+                s.picker_idx = idx;
+            }
+            let prev = engine.get_screensaver_delay_sec();
+            assert_eq!(engine.on_key_event(KEYCODE_DPAD_CENTER, ACTION_DOWN, 0, false), KEY_HANDLED);
+            let code = engine.on_key_event(KEYCODE_DPAD_CENTER, ACTION_UP, 0, false);
+            let expected_code = if sec == prev { KEY_CLICK } else { KEY_TOGGLE_SCREENSAVER };
+            assert_eq!(code, expected_code);
+            assert_eq!(engine.get_screensaver_delay_sec(), sec);
+            assert_eq!(engine.state.lock().unwrap().mode, Mode::ControlCenter);
+        }
+
+        // Selecting the same delay (0) again returns KEY_CLICK.
+        {
+            let mut s = engine.state.lock().unwrap();
+            s.mode = Mode::ControlCenterPicker;
+            s.picker_kind = PickerKind::Screensaver;
+            s.picker_idx = 4;
+        }
+        assert_eq!(engine.on_key_event(KEYCODE_DPAD_CENTER, ACTION_DOWN, 0, false), KEY_HANDLED);
+        assert_eq!(engine.on_key_event(KEYCODE_DPAD_CENTER, ACTION_UP, 0, false), KEY_CLICK);
     }
 }

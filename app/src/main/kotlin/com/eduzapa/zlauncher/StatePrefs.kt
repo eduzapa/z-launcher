@@ -82,6 +82,16 @@ class StatePrefs(context: Context) {
         prefs.edit().putBoolean(KEY_ONBOARDING_COMPLETED, completed).apply()
     }
 
+    fun loadScreensaverDelaySec(): Int {
+        val raw = prefs.getInt(KEY_SCREENSAVER_DELAY, 30)
+        return if (raw in VALID_SCREENSAVER_DELAYS) raw else 30
+    }
+
+    fun saveScreensaverDelaySec(seconds: Int) {
+        val clean = if (seconds in VALID_SCREENSAVER_DELAYS) seconds else 30
+        prefs.edit().putInt(KEY_SCREENSAVER_DELAY, clean).apply()
+    }
+
     companion object {
         const val WALLPAPER_AERIAL = 0
         const val WALLPAPER_STATIC = 1
@@ -96,6 +106,8 @@ class StatePrefs(context: Context) {
         private const val KEY_WALLPAPER_SOURCE = "wallpaper_source"
         private const val KEY_STATIC_WALLPAPER_ID = "static_wallpaper_id"
         private const val KEY_ONBOARDING_COMPLETED = "onboarding_completed"
+        private const val KEY_SCREENSAVER_DELAY = "screensaver_delay_sec"
         private val VALID_INTERVALS = setOf(0, 5, 15, 30)
+        private val VALID_SCREENSAVER_DELAYS = setOf(0, 15, 30, 60, 120)
     }
 }

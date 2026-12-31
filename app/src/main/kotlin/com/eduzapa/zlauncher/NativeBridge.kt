@@ -30,6 +30,7 @@ object NativeBridge {
     const val KEY_BUMP = 21
     const val KEY_ONBOARDING_COMPLETE = 22
     const val KEY_OPEN_ACCESSIBILITY = 23
+    const val KEY_TOGGLE_SCREENSAVER = 24
 
     const val ACCESSIBILITY_OFF = 0
     const val ACCESSIBILITY_ACTIVE = 1
@@ -54,6 +55,7 @@ object NativeBridge {
         glowMode: Int,
         soundsEnabled: Boolean,
         aerialIntervalMin: Int,
+        screensaverDelaySec: Int,
     )
     external fun nativeSetAerialInstalled(
         handle: Long,
@@ -81,6 +83,7 @@ object NativeBridge {
         progress: Float,
     )
     external fun nativeGetAerialIntervalMin(handle: Long): Int
+    external fun nativeGetScreensaverDelaySec(handle: Long): Int
     external fun nativeGetFocusPan(handle: Long): Float
     external fun nativeIsVideoActive(handle: Long): Boolean
     external fun nativeExportState(handle: Long): Array<String>
@@ -136,5 +139,6 @@ object NativeBridge {
     ): Int
     external fun nativeTakePendingLaunch(handle: Long): String?
     external fun nativeOnHomePressed(handle: Long)
+    external fun nativeOnResume(handle: Long)
     external fun nativeTrimMemory(handle: Long)
 }

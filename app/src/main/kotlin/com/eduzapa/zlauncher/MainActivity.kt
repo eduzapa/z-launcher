@@ -59,6 +59,7 @@ class MainActivity : Activity() {
     private var glowMode: Int = 0
     private var soundsEnabled: Boolean = true
     private var aerialIntervalMin: Int = 5
+    private var screensaverDelaySec: Int = 30
     @Volatile private var wallpaperSource: Int = StatePrefs.WALLPAPER_AERIAL
     @Volatile private var aerialInstalled: Boolean = false
     private var staticPackCount: Int = 1
@@ -92,6 +93,7 @@ class MainActivity : Activity() {
         glowMode = prefs.loadGlowMode()
         soundsEnabled = prefs.loadSoundsEnabled()
         aerialIntervalMin = prefs.loadAerialIntervalMin()
+        screensaverDelaySec = prefs.loadScreensaverDelaySec()
         wallpaperSource = prefs.loadWallpaperSource()
 
         appCatalog = AppCatalog(applicationContext, prefs)
@@ -100,7 +102,13 @@ class MainActivity : Activity() {
             enabled = soundsEnabled
         }
         nativeHandle = NativeBridge.nativeCreate()
-        NativeBridge.nativeSetPrefs(nativeHandle, glowMode, soundsEnabled, aerialIntervalMin)
+        NativeBridge.nativeSetPrefs(
+            nativeHandle,
+            glowMode,
+            soundsEnabled,
+            aerialIntervalMin,
+            screensaverDelaySec,
+        )
         NativeBridge.nativeSetAerialInstalled(nativeHandle, aerialInstalled)
 
         rootView = FrameLayout(this)
@@ -589,6 +597,9 @@ class MainActivity : Activity() {
         HomeAccessibilityService.markMainActivityShown(applicationContext)
         pushDeviceStatus()
         if (!fallbackActive.get()) {
+            if (nativeHandle != 0L) {
+                NativeBridge.nativeOnResume(nativeHandle)
+            }
             refreshAerialInstalled(syncPlayback = true)
             if (wallpaperSource == StatePrefs.WALLPAPER_STATIC) {
                 staticController.onResume()
@@ -765,6 +776,12 @@ class MainActivity : Activity() {
                 prefs.saveAerialIntervalMin(aerialIntervalMin)
                 aerialController.setRotationIntervalMin(aerialIntervalMin)
                 staticController.setRotationIntervalMin(aerialIntervalMin)
+                sounds.click(pan)
+                return true
+            }
+            NativeBridge.KEY_TOGGLE_SCREENSAVER -> {
+                screensaverDelaySec = NativeBridge.nativeGetScreensaverDelaySec(nativeHandle)
+                prefs.saveScreensaverDelaySec(screensaverDelaySec)
                 sounds.click(pan)
                 return true
             }

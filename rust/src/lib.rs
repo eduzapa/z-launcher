@@ -94,9 +94,15 @@ pub extern "system" fn Java_com_eduzapa_zlauncher_NativeBridge_nativeSetPrefs(
     glow_mode: jint,
     sounds_enabled: jboolean,
     aerial_interval_min: jint,
+    screensaver_delay_sec: jint,
 ) {
     if let Some(engine) = unsafe { engine_ref(handle) } {
-        engine.set_prefs(glow_mode, sounds_enabled == JNI_TRUE, aerial_interval_min);
+        engine.set_prefs(
+            glow_mode,
+            sounds_enabled == JNI_TRUE,
+            aerial_interval_min,
+            screensaver_delay_sec,
+        );
     }
 }
 
@@ -183,6 +189,17 @@ pub extern "system" fn Java_com_eduzapa_zlauncher_NativeBridge_nativeGetAerialIn
     unsafe { engine_ref(handle) }
         .map(|e| e.get_aerial_interval_min())
         .unwrap_or(5)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_eduzapa_zlauncher_NativeBridge_nativeGetScreensaverDelaySec(
+    _env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+) -> jint {
+    unsafe { engine_ref(handle) }
+        .map(|e| e.get_screensaver_delay_sec())
+        .unwrap_or(30)
 }
 
 #[no_mangle]
@@ -461,6 +478,17 @@ pub extern "system" fn Java_com_eduzapa_zlauncher_NativeBridge_nativeOnHomePress
 ) {
     if let Some(engine) = unsafe { engine_ref(handle) } {
         engine.on_home_pressed();
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_eduzapa_zlauncher_NativeBridge_nativeOnResume(
+    _env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+) {
+    if let Some(engine) = unsafe { engine_ref(handle) } {
+        engine.on_resume();
     }
 }
 

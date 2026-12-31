@@ -6,9 +6,7 @@ mod renderer;
 mod shaders;
 mod text;
 
-use std::slice;
-
-use jni::objects::{JByteArray, JByteBuffer, JClass, JObjectArray, JString};
+use jni::objects::{JByteArray, JFloatArray, JClass, JObjectArray, JString};
 use jni::sys::{jboolean, jfloat, jint, jlong, jobjectArray, jstring, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 use log::{info, LevelFilter};
@@ -366,40 +364,18 @@ pub extern "system" fn Java_com_eduzapa_zlauncher_NativeBridge_nativeSubmitStati
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_eduzapa_zlauncher_NativeBridge_nativeSubmitBackdropFrame(
+pub extern "system" fn Java_com_eduzapa_zlauncher_NativeBridge_nativeVideoFrame(
     env: JNIEnv,
     _cls: JClass,
     handle: jlong,
-    rgba: JByteBuffer,
-    width: jint,
-    height: jint,
+    texture: jint,
+    matrix: JFloatArray,
+    now_ns: jlong,
 ) {
-    let Some(engine) = (unsafe { engine_ref(handle) }) else {
-        return;
-    };
-    let (Ok(ptr), Ok(cap)) = (
-        env.get_direct_buffer_address(&rgba),
-        env.get_direct_buffer_capacity(&rgba),
-    ) else {
-        return;
-    };
-    let needed = (width.max(0) as usize) * (height.max(0) as usize) * 4;
-    if needed == 0 || cap < needed || ptr.is_null() {
-        return;
-    }
-    let slice = unsafe { slice::from_raw_parts(ptr, needed) };
-    engine.submit_backdrop_slice(slice, width as u32, height as u32);
-}
-
-#[no_mangle]
-pub extern "system" fn Java_com_eduzapa_zlauncher_NativeBridge_nativeSetVideoRendering(
-    _env: JNIEnv,
-    _cls: JClass,
-    handle: jlong,
-    rendering: jboolean,
-) {
-    if let Some(engine) = unsafe { engine_ref(handle) } {
-        engine.set_video_rendering(rendering == JNI_TRUE);
+    let Some(engine) = (unsafe { engine_ref(handle) }) else { return };
+    let mut transform = [0.0; 16];
+    if env.get_float_array_region(&matrix, 0, &mut transform).is_ok() {
+        engine.video_frame(texture as u32, transform, now_ns as u64);
     }
 }
 

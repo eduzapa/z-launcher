@@ -4,14 +4,12 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
-import android.graphics.Bitmap
+import android.graphics.SurfaceTexture
 import android.net.Uri
-import android.os.Handler
 import android.os.IBinder
-import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
-import android.view.PixelCopy
-import android.view.SurfaceView
+import android.view.Surface
 import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -19,8 +17,12 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -28,55 +30,49 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
-import kotlin.coroutines.resume
 import tv.projectivy.plugin.wallpaperprovider.api.Event
 import tv.projectivy.plugin.wallpaperprovider.api.IWallpaperProviderService
 import tv.projectivy.plugin.wallpaperprovider.api.WallpaperType
 import java.io.IOException
-import java.nio.ByteBuffer
 
 class AerialVideoController(
-    private val context: Context,
-    private val surfaceView: SurfaceView,
+    context: Context,
     private val scope: CoroutineScope,
-    private val onRenderingChanged: (Boolean) -> Unit,
-    private val onBackdropFrame: (ByteBuffer, Int, Int) -> Unit,
 ) {
     private val appContext = context.applicationContext
-    private val mainHandler = Handler(Looper.getMainLooper())
+    private var output: Surface? = null
+    private var texture: SurfaceTexture? = null
     private val pending = ArrayDeque<Uri>()
 
     private var player: ExoPlayer? = null
     private var currentUri: Uri? = null
+    private var videoCache: AerialCache? = null
+    private var resumePositionMs = 0L
     private var started = false
     private var resumed = false
     private var gridCovering = false
-    private var videoRendering = false
     private var rotateIntervalMin = 5
 
     private var catalogJob: Job? = null
+    private var retryJob: Job? = null
     private var rotateJob: Job? = null
-    private var sampleJob: Job? = null
 
-    private val sampleBitmap = Bitmap.createBitmap(SAMPLE_W, SAMPLE_H, Bitmap.Config.ARGB_8888)
-    private val sampleBuffer: ByteBuffer = ByteBuffer.allocateDirect(SAMPLE_W * SAMPLE_H * 4)
-    private var consecutiveCopyFailures = 0
-    private var pixelCopyDisabled = false
-    private var loggedFirstCopy = false
-    private var copyInFlight = false
-    private var destroyed = false
+    // ExoPlayer owns the decoder, while the GL context keeps the last latched image.
+    fun setOutput(next: SurfaceTexture?) {
+        val surface = next?.let { Surface(it) }
+        player?.setVideoSurface(surface)
+        output?.release()
+        texture?.release()
+        output = surface
+        texture = next
+    }
 
     fun onStart() {
         started = true
-        if (currentUri != null) {
-            startPlayer(currentUri!!)
-        } else {
-            loadNextAerial()
-        }
-        scheduleRotation()
+        // Start the network request while Android restores the window and GL surface.
+        if (!gridCovering && player == null) currentUri?.let { startPlayer(it) }
     }
 
     fun onResume() {
@@ -96,35 +92,45 @@ class AerialVideoController(
     }
 
     private fun syncPlayback() {
-        val active = resumed && !gridCovering
-        player?.playWhenReady = active
-        if (active && videoRendering) {
-            startSampler()
-        } else {
-            stopSampler()
+        val active = started && resumed && !gridCovering
+        if (active && player?.playerError != null && retryJob?.isActive != true) {
+            releasePlayer()
         }
+        if (active && player == null && catalogJob?.isActive != true) {
+            val uri = currentUri
+            if (uri == null) loadNextAerial() else startPlayer(uri)
+        }
+        if (!active || rotateJob == null) scheduleRotation()
+        player?.playWhenReady = active
     }
 
     fun onStop() {
         started = false
         resumed = false
-        stopSampler()
         rotateJob?.cancel()
         rotateJob = null
         catalogJob?.cancel()
         catalogJob = null
+        player?.let {
+            if (currentUri != null && it.isCurrentMediaItemSeekable) {
+                resumePositionMs = it.currentPosition.coerceAtLeast(0L)
+            }
+        }
         releasePlayer()
     }
 
     fun onDestroy() {
-        destroyed = true
         onStop()
-        if (!copyInFlight && !sampleBitmap.isRecycled) {
-            sampleBitmap.recycle()
-        }
+        setOutput(null)
+    }
+
+    fun discardVideoCache() {
+        videoCache = null
     }
 
     fun clearCache() {
+        resumePositionMs = 0L
+        videoCache = null
         currentUri = null
         pending.clear()
     }
@@ -142,7 +148,7 @@ class AerialVideoController(
     private fun scheduleRotation() {
         rotateJob?.cancel()
         rotateJob = null
-        if (rotateIntervalMin <= 0) return
+        if (!started || !resumed || gridCovering || rotateIntervalMin <= 0) return
         val intervalMs = rotateIntervalMin * 60_000L
         rotateJob = scope.launch {
             while (isActive && started) {
@@ -158,22 +164,36 @@ class AerialVideoController(
         catalogJob?.cancel()
         catalogJob = scope.launch {
             val uri = runCatching { nextAerialUri(currentUri) }
-                .onFailure { Log.w(TAG, "Aerial Views lookup failed: ${it.message}") }
+                .onFailure {
+                    if (it is CancellationException) throw it
+                    Log.w(TAG, "Aerial Views lookup failed: ${it.message}")
+                }
                 .getOrNull() ?: return@launch
+            resumePositionMs = 0L
+            videoCache = null
             currentUri = uri
             Log.i(TAG, "Playing Aerial Views video: $uri")
-            if (started) startPlayer(uri)
+            if (started && resumed && !gridCovering) startPlayer(uri) else releasePlayer()
         }
     }
 
     @OptIn(UnstableApi::class)
     private fun startPlayer(uri: Uri) {
         releasePlayer()
-        val exo = ExoPlayer.Builder(appContext)
+        val prepareStart = SystemClock.elapsedRealtime()
+        val builder = ExoPlayer.Builder(appContext)
+        if (uri.scheme == "https") {
+            val cache = videoCache ?: AerialCache(uri).also { videoCache = it }
+            val http = DefaultHttpDataSource.Factory()
+            builder.setMediaSourceFactory(DefaultMediaSourceFactory(DataSource.Factory {
+                cache.wrap(http.createDataSource())
+            }))
+        }
+        val exo = builder
             .setLoadControl(
                 DefaultLoadControl.Builder()
-                    .setBufferDurationsMs(1_000, 3_000, 250, 500)
-                    .setTargetBufferBytes(6 * 1024 * 1024)
+                    .setBufferDurationsMs(1_000, 2_000, 250, 500)
+                    .setTargetBufferBytes(4 * 1024 * 1024)
                     .setPrioritizeTimeOverSizeThresholds(false)
                     .build(),
             )
@@ -189,8 +209,7 @@ class AerialVideoController(
         exo.addListener(object : Player.Listener {
             override fun onRenderedFirstFrame() {
                 if (player !== exo) return
-                Log.i(TAG, "Aerial Views first frame rendered!")
-                setRendering(true)
+                Log.i(TAG, "Aerial first frame in ${SystemClock.elapsedRealtime() - prepareStart} ms")
             }
 
             override fun onVideoSizeChanged(videoSize: VideoSize) {
@@ -203,108 +222,27 @@ class AerialVideoController(
 
             override fun onPlayerError(error: PlaybackException) {
                 if (player !== exo) return
+                videoCache = null
                 Log.w(TAG, "Aerial playback error: ${error.errorCodeName}", error)
-                setRendering(false)
-                scope.launch {
+                retryJob?.cancel()
+                retryJob = scope.launch {
                     delay(4_000)
-                    if (started) loadNextAerial()
+                    if (player === exo && started && resumed && !gridCovering) loadNextAerial()
                 }
             }
         })
-        exo.setVideoSurfaceView(surfaceView)
-        exo.setMediaItem(MediaItem.fromUri(uri))
+        exo.setVideoSurface(output)
+        exo.setMediaItem(MediaItem.fromUri(uri), resumePositionMs)
         exo.playWhenReady = resumed && !gridCovering
         exo.prepare()
     }
 
     private fun releasePlayer() {
+        retryJob?.cancel()
+        retryJob = null
         val current = player ?: return
         player = null
         runCatching { current.release() }
-        setRendering(false)
-    }
-
-    private fun setRendering(rendering: Boolean) {
-        if (videoRendering == rendering) return
-        videoRendering = rendering
-        onRenderingChanged(rendering)
-        syncPlayback()
-    }
-
-    private fun startSampler() {
-        if (pixelCopyDisabled || sampleJob?.isActive == true) return
-        sampleJob = scope.launch {
-            while (isActive && !destroyed && resumed && !gridCovering && videoRendering && !pixelCopyDisabled) {
-                if (!copyInFlight) {
-                    requestBackdropCopy()
-                }
-                delay(SAMPLE_INTERVAL_MS)
-            }
-        }
-    }
-
-    private fun stopSampler() {
-        sampleJob?.cancel()
-        sampleJob = null
-    }
-
-    private suspend fun requestBackdropCopy() {
-        if (destroyed || sampleBitmap.isRecycled || copyInFlight) return
-        if (surfaceView.holder.surface?.isValid != true || surfaceView.width <= 0 || surfaceView.height <= 0) {
-            return
-        }
-        val result = suspendCancellableCoroutine<Int?> { cont ->
-            copyInFlight = true
-            try {
-                PixelCopy.request(
-                    surfaceView,
-                    sampleBitmap,
-                    { copyResult ->
-                        copyInFlight = false
-                        if (destroyed) {
-                            if (!sampleBitmap.isRecycled) {
-                                sampleBitmap.recycle()
-                            }
-                            if (cont.isActive) cont.resume(null)
-                        } else if (cont.isActive) {
-                            cont.resume(copyResult)
-                        }
-                    },
-                    mainHandler,
-                )
-            } catch (e: IllegalArgumentException) {
-                copyInFlight = false
-                consecutiveCopyFailures++
-                if (consecutiveCopyFailures >= MAX_COPY_FAILURES) {
-                    pixelCopyDisabled = true
-                    Log.w(TAG, "PixelCopy unavailable: ${e.message}; using smoked-glass fallback")
-                    stopSampler()
-                }
-                if (cont.isActive) cont.resume(null)
-            }
-        } ?: return
-
-        if (destroyed || sampleBitmap.isRecycled || !resumed || gridCovering || !videoRendering || pixelCopyDisabled) {
-            return
-        }
-        if (result == PixelCopy.SUCCESS) {
-            consecutiveCopyFailures = 0
-            if (!loggedFirstCopy) {
-                loggedFirstCopy = true
-                Log.i(TAG, "PixelCopy backdrop sampling active (${SAMPLE_W}x${SAMPLE_H})")
-            }
-            sampleBuffer.rewind()
-            sampleBitmap.copyPixelsToBuffer(sampleBuffer)
-            sampleBuffer.rewind()
-            onBackdropFrame(sampleBuffer, SAMPLE_W, SAMPLE_H)
-        } else {
-            consecutiveCopyFailures++
-            if (consecutiveCopyFailures >= MAX_COPY_FAILURES) {
-                pixelCopyDisabled = true
-                Log.w(TAG, "PixelCopy disabled after $consecutiveCopyFailures failures (last code=$result); using smoked-glass fallback")
-                stopSampler()
-            }
-        }
     }
 
     private suspend fun nextAerialUri(current: Uri?): Uri {
@@ -360,9 +298,5 @@ class AerialVideoController(
     companion object {
         const val PACKAGE_NAME = "com.neilturner.aerialviews"
         private const val TAG = "ZLauncher"
-        private const val SAMPLE_W = 160
-        private const val SAMPLE_H = 90
-        private const val SAMPLE_INTERVAL_MS = 400L
-        private const val MAX_COPY_FAILURES = 5
     }
 }

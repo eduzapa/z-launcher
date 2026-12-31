@@ -266,8 +266,6 @@ struct SharedState {
     cc_open: Spring,
     dock_tint: Spring,
     wallpaper_alpha: Spring,
-    aerial_veil: Spring,
-    ever_rendered_video: bool,
     press_down_mode: Option<Mode>,
     long_pressed: bool,
     pending_launch: Option<String>,
@@ -350,8 +348,6 @@ impl SharedState {
             cc_open: Spring::new(0.0, 380.0, 34.0),
             dock_tint: Spring::new(0.16, 30.0, 10.0),
             wallpaper_alpha: Spring::new(1.0, 140.0, 22.0),
-            aerial_veil: Spring::new(0.0, 120.0, 22.0),
-            ever_rendered_video: false,
             press_down_mode: None,
             long_pressed: false,
             pending_launch: None,
@@ -858,8 +854,8 @@ impl Engine {
             s.aerial_installed = installed;
             if !installed && s.wallpaper_source == WALLPAPER_AERIAL {
                 s.video_rendering = false;
-                s.ever_rendered_video = false;
-                s.aerial_veil.target = 0.0;
+                s.backdrop_w = 0;
+                s.backdrop_dirty = false;
                 s.wallpaper_alpha.target = 1.0;
             }
             if prev_installed != installed {
@@ -996,6 +992,10 @@ impl Engine {
         }
         if let Ok(mut s) = self.state.lock() {
             s.backdrop_filter.reset();
+            // A new context cannot display a texture from the old decoder surface.
+            s.video_rendering = false;
+            s.wallpaper_alpha.snap(1.0);
+            s.backdrop_dirty = s.backdrop_w > 0 && !s.backdrop_staging.is_empty();
         }
         if let Ok(mut last) = self.last_frame_ns.lock() {
             *last = 0;
@@ -1135,16 +1135,15 @@ impl Engine {
             s.static_pack_count = static_pack_count.max(1);
             if new_mode == WALLPAPER_STATIC {
                 s.video_rendering = false;
-                s.ever_rendered_video = false;
-                s.aerial_veil.target = 0.0;
+                s.backdrop_w = 0;
+                s.backdrop_dirty = false;
                 s.wallpaper_alpha.target = 1.0;
                 if mode_changed {
-                    s.aerial_veil.snap(0.0);
                     s.wallpaper_alpha.snap(1.0);
                 }
             } else if mode_changed {
-                s.ever_rendered_video = false;
-                s.aerial_veil.snap(0.0);
+                s.backdrop_w = 0;
+                s.backdrop_dirty = false;
                 s.wallpaper_alpha.snap(1.0);
             }
             if mode_changed {
@@ -1217,26 +1216,21 @@ impl Engine {
         }
     }
 
-    pub fn set_video_rendering(&self, rendering: bool) {
-        if let Ok(mut s) = self.state.lock() {
-            if s.wallpaper_source == WALLPAPER_STATIC {
-                return;
+    pub fn video_frame(&self, texture: u32, transform: [f32; 16], now: u64) {
+        let Ok(mut guard) = self.renderer.lock() else { return };
+        let Some(r) = guard.as_mut() else { return };
+        {
+            let Ok(mut s) = self.state.lock() else { return };
+            if s.wallpaper_source != WALLPAPER_AERIAL || !s.aerial_installed { return; }
+            if !unsafe { r.set_video_texture(texture, transform) } { return; }
+            if !s.video_rendering {
+                info!("Aerial texture ready on launcher GL surface");
+                s.video_rendering = true;
+                s.wallpaper_alpha.snap(0.0);
             }
-            s.video_rendering = rendering;
-            if rendering {
-                s.ever_rendered_video = true;
-                s.wallpaper_alpha.target = 0.0;
-                s.aerial_veil.target = 0.0;
-            } else {
-                s.backdrop_filter.reset();
-                if s.ever_rendered_video {
-                    // Keep blurred last frame veil instead of flashing default_wallpaper during Aerial switch.
-                    s.wallpaper_alpha.snap(0.0);
-                    s.aerial_veil.target = 1.0;
-                } else {
-                    s.wallpaper_alpha.target = 1.0;
-                }
-            }
+        }
+        if let Some(sample) = unsafe { r.sample_video(now) } {
+            self.submit_backdrop_slice(sample, 160, 90);
         }
     }
 
@@ -2126,7 +2120,7 @@ impl Engine {
             return;
         };
 
-        let (pending_tiles, pending_wallpaper, is_static_mode, video_rendering_now, backdrop_dims, need_heavy, trim_requested) = {
+        let (pending_tiles, pending_wallpaper, is_static_mode, keep_video_backdrop, video_rendering_now, backdrop_dims, need_heavy, trim_requested) = {
             let mut s = self.state.lock().unwrap();
             let mut tiles = Vec::with_capacity(MAX_UPLOADS_PER_FRAME);
             for _ in 0..MAX_UPLOADS_PER_FRAME {
@@ -2138,7 +2132,7 @@ impl Engine {
             }
             let wp = s.pending_wallpaper.take();
             let is_static_mode = s.wallpaper_source == WALLPAPER_STATIC;
-            let video_rendering_now = s.video_rendering;
+            let keep_video_backdrop = s.video_rendering || s.backdrop_w > 0;
             let trim = std::mem::take(&mut s.trim_requested);
 
             if s.mode == Mode::MoveDock || s.mode == Mode::MoveGrid {
@@ -2156,7 +2150,6 @@ impl Engine {
             s.onboarding.step_springs(dt);
             s.dock_tint.step(dt);
             s.wallpaper_alpha.step(dt);
-            s.aerial_veil.step(dt);
             let SharedState { dock, grid, hidden, cc_lit, cc_dip, cc_sub_lit, cc_sub_dip, picker_lit, picker_dip, menu_lit, menu_dip, .. } = &mut *s;
             for t in dock.iter_mut().chain(grid.iter_mut()).chain(hidden.iter_mut()) {
                 t.lit.step(dt);
@@ -2191,7 +2184,7 @@ impl Engine {
                 None
             };
 
-            (tiles, wp, is_static_mode, video_rendering_now, bg_dims, need_heavy, trim)
+            (tiles, wp, is_static_mode, keep_video_backdrop, s.video_rendering, bg_dims, need_heavy, trim)
         };
 
         unsafe {
@@ -2201,16 +2194,15 @@ impl Engine {
                 info!("Trim memory: cleared glyph atlas cache");
             }
             if let Some(wp) = pending_wallpaper {
-                r.upload_static_wallpaper(wp.width, wp.height, &wp.rgba, wp.crossfade, is_static_mode || !video_rendering_now, need_heavy);
+                r.upload_static_wallpaper(wp.width, wp.height, &wp.rgba, wp.crossfade, is_static_mode || !keep_video_backdrop, need_heavy);
             }
             if let Some((bw, bh)) = backdrop_dims {
                 let buf = std::mem::take(&mut r.backdrop_upload_buf);
                 r.upload_backdrop_frame(bw, bh, &buf, need_heavy);
                 if let Ok(mut s) = self.state.lock() {
-                    if s.backdrop_staging.is_empty() {
-                        s.backdrop_staging = buf;
-                    } else {
-                        r.backdrop_upload_buf = buf;
+                    r.backdrop_upload_buf = buf;
+                    if !s.backdrop_dirty {
+                        std::mem::swap(&mut s.backdrop_staging, &mut r.backdrop_upload_buf);
                     }
                 } else {
                     r.backdrop_upload_buf = buf;
@@ -2245,7 +2237,7 @@ impl Engine {
             let opaque_overlay = grid_blur_check >= 0.999 || hidden_open_now >= 0.999;
             r.ensure_mixed_blur();
 
-            r.begin_frame(!(opaque_overlay || wallpaper_opaque));
+            r.begin_frame(!(opaque_overlay || wallpaper_opaque || video_rendering_now));
 
             let s = self.state.lock().unwrap();
             if !r.glyphs_prewarmed {
@@ -2264,7 +2256,7 @@ impl Engine {
             let onb_alpha = onb_raw.clamp(0.0, 1.0);
             let home_vis = (1.0 - onb_alpha * 1.35).clamp(0.0, 1.0);
             let wallpaper_alpha = s.wallpaper_alpha.value.clamp(0.0, 1.0);
-            let aerial_veil = s.aerial_veil.value.clamp(0.0, 1.0);
+
             let dock_tint = s.dock_tint.value;
             let dock_scroll = s.dock_scroll.value;
             let hidden_scroll = s.hidden_scroll.value;
@@ -2335,7 +2327,7 @@ impl Engine {
             let grid_tiles = map_tiles(&s.grid);
             let hidden_tiles = map_tiles(&s.hidden);
 
-            // 1. Static wallpaper (or startup poster) via zero-SDF single-pass shader OR Aerial crossfade veil.
+            // 1. Draw the wallpaper or the last decoder image into the same opaque framebuffer as the UI.
             let fold_cc_scrim = wallpaper_opaque
                 && cc_open > 0.56
                 && home_scroll < 0.5
@@ -2362,13 +2354,13 @@ impl Engine {
                         wp_dim_cutoff,
                     );
                 }
-            } else if aerial_veil > 0.004 && overlay_open < 0.995 {
-                r.draw_fast_backdrop(0.28, aerial_veil, false, true);
+            } else if s.video_rendering && overlay_open < 0.995 {
+                r.draw_video(false);
             }
 
             // 2. Blurred frosted backdrop fading in smoothly as the unified sheet scrolls up.
             if grid_blur > 0.005 && hidden_open < 0.995 {
-                r.draw_fast_backdrop(0.46, grid_blur, grid_blur >= 0.999, false);
+                r.draw_fast_backdrop(0.46, grid_blur, grid_blur >= 0.999);
             }
 
             // 3. Unified tvOS 27 Home Sheet: Liquid Glass Dock + 6-column App Grid on one canvas.
@@ -2554,7 +2546,7 @@ impl Engine {
 
             // 5. Hidden Apps overlay grid.
             if hidden_open > 0.005 {
-                r.draw_fast_backdrop(0.62, hidden_open, hidden_open >= 0.999, false);
+                r.draw_fast_backdrop(0.62, hidden_open, hidden_open >= 0.999);
                 if let Some(fonts) = s.fonts.as_ref() {
                     let hint = "Apps ocultas · Mantén OK para mostrar";
                     let hw = r.atlas.measure_width_dp(fonts, FontWeight::Medium, 13.5, r.scale, hint, 0.0);
@@ -3697,5 +3689,38 @@ unsafe fn draw_app_tile(
             0.4,
             1.0,
         );
+    }
+}
+
+#[cfg(test)]
+mod wallpaper_tests {
+    use super::*;
+
+    #[test]
+    fn changing_source_discards_the_video_and_its_dock_sample() {
+        let engine = Engine::new();
+        engine.set_aerial_installed(true);
+        {
+            let mut s = engine.state.lock().unwrap();
+            s.video_rendering = true;
+            s.wallpaper_alpha.snap(0.0);
+        }
+        engine.submit_backdrop_slice(&[128; 16 * 9 * 4], 16, 9);
+        engine.set_wallpaper_mode(WALLPAPER_STATIC, String::new(), 1);
+        engine.set_wallpaper_mode(WALLPAPER_AERIAL, String::new(), 1);
+        let s = engine.state.lock().unwrap();
+        assert_eq!(s.wallpaper_alpha.value, 1.0);
+        assert!(!s.video_rendering);
+        assert!(!s.backdrop_dirty);
+    }
+
+    #[test]
+    fn no_renderer_keeps_the_startup_wallpaper() {
+        let engine = Engine::new();
+        engine.set_aerial_installed(true);
+        engine.video_frame(1, [0.0; 16], 1);
+        let s = engine.state.lock().unwrap();
+        assert!(!s.video_rendering);
+        assert_eq!(s.wallpaper_alpha.value, 1.0);
     }
 }

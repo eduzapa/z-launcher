@@ -630,3 +630,27 @@ void main() {
     frag_color = vec4(c * u_alpha, u_alpha);
 }
 "#;
+
+// SurfaceTexture supplies both the decoder crop and the buffer orientation.
+pub const VIDEO_VERT: &str = r#"#version 300 es
+layout(location = 0) in vec2 a_pos;
+uniform mat4 u_transform;
+uniform float u_readback;
+out vec2 v_uv;
+void main() {
+    v_uv = (u_transform * vec4(a_pos.x, 1.0 - a_pos.y, 0.0, 1.0)).xy;
+    float y = (1.0 - 2.0 * a_pos.y) * (1.0 - 2.0 * u_readback);
+    gl_Position = vec4(2.0 * a_pos.x - 1.0, y, 0.0, 1.0);
+}
+"#;
+
+pub const VIDEO_FRAG: &str = r#"#version 300 es
+#extension GL_OES_EGL_image_external_essl3 : require
+precision mediump float;
+in vec2 v_uv;
+uniform samplerExternalOES u_video;
+out vec4 frag_color;
+void main() {
+    frag_color = vec4(texture(u_video, v_uv).rgb, 1.0);
+}
+"#;

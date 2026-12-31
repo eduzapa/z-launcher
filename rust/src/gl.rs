@@ -26,6 +26,7 @@ pub const GL_DEPTH_TEST: GLenum = 0x0B71;
 pub const GL_CULL_FACE: GLenum = 0x0B44;
 pub const GL_UNPACK_ALIGNMENT: GLenum = 0x0CF5;
 
+pub const GL_TEXTURE_EXTERNAL_OES: GLenum = 0x8D65;
 pub const GL_TEXTURE_2D: GLenum = 0x0DE1;
 pub const GL_TEXTURE0: GLenum = 0x84C0;
 pub const GL_TEXTURE1: GLenum = 0x84C1;
@@ -63,6 +64,8 @@ pub const GL_VERSION: GLenum = 0x1F02;
 
 #[link(name = "GLESv3")]
 extern "C" {
+    pub fn glUniformMatrix4fv(location: GLint, count: GLsizei, transpose: GLboolean, value: *const GLfloat);
+    pub fn glReadPixels(x: GLint, y: GLint, w: GLsizei, h: GLsizei, format: GLenum, ty: GLenum, data: *mut c_void);
     pub fn glActiveTexture(texture: GLenum);
     pub fn glAttachShader(program: GLuint, shader: GLuint);
     pub fn glBindBuffer(target: GLenum, buffer: GLuint);

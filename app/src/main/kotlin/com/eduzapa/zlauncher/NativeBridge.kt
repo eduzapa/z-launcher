@@ -1,6 +1,5 @@
 package com.eduzapa.zlauncher
 
-import java.nio.ByteBuffer
 
 object NativeBridge {
     init {
@@ -114,13 +113,7 @@ object NativeBridge {
         height: Int,
         crossfade: Boolean,
     )
-    external fun nativeSubmitBackdropFrame(
-        handle: Long,
-        rgba: ByteBuffer,
-        width: Int,
-        height: Int,
-    )
-    external fun nativeSetVideoRendering(handle: Long, rendering: Boolean)
+    external fun nativeVideoFrame(handle: Long, texture: Int, matrix: FloatArray, nowNs: Long)
     external fun nativeSetClockText(
         handle: Long,
         timeText: String,

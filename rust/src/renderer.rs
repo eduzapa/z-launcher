@@ -14,6 +14,17 @@ pub struct GlTexture {
     pub height: u32,
 }
 
+struct VideoLayer {
+    program: GLuint,
+    transform_loc: GLint,
+    readback_loc: GLint,
+    texture: GLuint,
+    transform: [f32; 16],
+    sample: Option<FboTarget>,
+    last_sample: u64,
+    pixels: Vec<u8>,
+}
+
 pub struct Renderer {
     quad_vao: GLuint,
 
@@ -51,6 +62,7 @@ pub struct Renderer {
     wallpaper_loc: WallpaperLocs,
 
     raw_backdrop: Option<GlTexture>,
+    video: Option<VideoLayer>,
     blur_a: Option<FboTarget>,
     blur_b: Option<FboTarget>,
     blur_prev: Option<FboTarget>,
@@ -417,6 +429,7 @@ impl Renderer {
             wallpaper_prog,
             wallpaper_loc,
             raw_backdrop: None,
+            video: None,
             blur_a,
             blur_b,
             blur_prev,
@@ -444,13 +457,16 @@ impl Renderer {
     }
 
     pub unsafe fn set_viewport(&mut self, width: u32, height: u32) {
+        let old_scale = self.scale;
         self.surface_w = width.max(1);
         self.surface_h = height.max(1);
         self.scale = (self.surface_w as f32 / self.canvas_w).max(0.5);
         self.aa_dp = (1.0 / self.scale).max(0.25);
         glViewport(0, 0, self.surface_w as GLsizei, self.surface_h as GLsizei);
-        self.atlas.clear();
-        self.glyphs_prewarmed = false;
+        if self.scale != old_scale {
+            self.atlas.clear();
+            self.glyphs_prewarmed = false;
+        }
         info!(
             "Surface resized: {}x{} (virtual {}x{}, scale={:.2}, aa={:.2}dp)",
             self.surface_w, self.surface_h, self.canvas_w, self.canvas_h, self.scale, self.aa_dp
@@ -691,7 +707,68 @@ impl Renderer {
         glBindVertexArray(self.quad_vao);
     }
 
-    pub unsafe fn draw_fast_backdrop(&self, tint: f32, alpha: f32, opaque: bool, use_mixed: bool) {
+    pub unsafe fn set_video_texture(&mut self, texture: GLuint, transform: [f32; 16]) -> bool {
+        if let Some(video) = self.video.as_mut() {
+            video.texture = texture;
+            video.transform = transform;
+            return true;
+        }
+        let program = match compile_program(VIDEO_VERT, VIDEO_FRAG, "aerial") {
+            Ok(id) => id,
+            Err(e) => {
+                error!("Video shader unavailable: {e}");
+                return false;
+            }
+        };
+        glUseProgram(program);
+        glUniform1i(uniform_loc(program, "u_video"), 0);
+        self.video = Some(VideoLayer {
+            program,
+            transform_loc: uniform_loc(program, "u_transform"),
+            readback_loc: uniform_loc(program, "u_readback"),
+            texture,
+            transform,
+            sample: create_fbo_target(160, 90).ok(),
+            last_sample: 0,
+            pixels: vec![0; 160 * 90 * 4],
+        });
+        true
+    }
+
+    pub unsafe fn draw_video(&self, readback: bool) {
+        let Some(video) = self.video.as_ref() else { return };
+        glDisable(GL_BLEND);
+        glBindVertexArray(self.quad_vao);
+        glUseProgram(video.program);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_EXTERNAL_OES, video.texture);
+        glUniformMatrix4fv(video.transform_loc, 1, GL_FALSE, video.transform.as_ptr());
+        glUniform1f(video.readback_loc, if readback { 1.0 } else { 0.0 });
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        glEnable(GL_BLEND);
+    }
+
+    // Only read the small dock sample on new video frames, never the full screen.
+    pub unsafe fn sample_video(&mut self, now: u64) -> Option<&[u8]> {
+        let video = self.video.as_ref()?;
+        let target = video.sample?;
+        if now.saturating_sub(video.last_sample) < 400_000_000 { return None; }
+        glBindFramebuffer(GL_FRAMEBUFFER, target.fbo);
+        glViewport(0, 0, 160, 90);
+        self.draw_video(true);
+        let video = self.video.as_mut()?;
+        glReadPixels(0, 0, 160, 90, GL_RGBA, GL_UNSIGNED_BYTE, video.pixels.as_mut_ptr().cast());
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glViewport(0, 0, self.surface_w as GLsizei, self.surface_h as GLsizei);
+        video.last_sample = now;
+        Some(&video.pixels)
+    }
+
+    pub unsafe fn draw_fast_backdrop(&self, tint: f32, alpha: f32, opaque: bool) {
+        self.draw_backdrop(self.heavy_blur.as_ref(), tint, alpha, opaque);
+    }
+
+    unsafe fn draw_backdrop(&self, target: Option<&FboTarget>, tint: f32, alpha: f32, opaque: bool) {
         if alpha <= 0.004 {
             return;
         }
@@ -700,11 +777,6 @@ impl Renderer {
         }
         let l = &self.backdrop_loc;
         glUseProgram(self.backdrop_prog);
-        let target = if use_mixed {
-            self.blur_mixed.as_ref().or(self.blur_curr.as_ref())
-        } else {
-            self.heavy_blur.as_ref()
-        };
         let use_bg = self.has_backdrop && target.is_some();
         glUniform1f(l.has_backdrop, if use_bg { 1.0 } else { 0.0 });
         if let Some(t) = target.filter(|_| use_bg) {

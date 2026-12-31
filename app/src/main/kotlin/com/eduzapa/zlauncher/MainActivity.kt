@@ -5,7 +5,10 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.graphics.SurfaceTexture
 import android.graphics.PixelFormat
+import android.opengl.GLES20
+import android.opengl.GLES11Ext
 import android.opengl.GLSurfaceView
 import android.os.Build
 import android.os.Bundle
@@ -14,8 +17,6 @@ import android.text.format.DateFormat
 import android.util.Log
 import android.view.KeyEvent
 import android.view.Surface
-import android.view.SurfaceView
-import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import kotlinx.coroutines.CoroutineScope
@@ -30,6 +31,7 @@ import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
@@ -38,7 +40,6 @@ class MainActivity : Activity() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private var nativeHandle: Long = 0L
-    private lateinit var videoSurfaceView: SurfaceView
     private lateinit var glSurfaceView: GLSurfaceView
     private lateinit var prefs: StatePrefs
     private lateinit var appCatalog: AppCatalog
@@ -50,8 +51,8 @@ class MainActivity : Activity() {
     private var glowMode: Int = 0
     private var soundsEnabled: Boolean = true
     private var aerialIntervalMin: Int = 5
-    private var wallpaperSource: Int = StatePrefs.WALLPAPER_AERIAL
-    private var aerialInstalled: Boolean = false
+    @Volatile private var wallpaperSource: Int = StatePrefs.WALLPAPER_AERIAL
+    @Volatile private var aerialInstalled: Boolean = false
     private var staticPackCount: Int = 1
     private var activityStarted: Boolean = false
     private var activityResumed: Boolean = false
@@ -100,10 +101,9 @@ class MainActivity : Activity() {
             ViewGroup.LayoutParams.MATCH_PARENT,
         )
 
-        videoSurfaceView = SurfaceView(this).apply {
-            visibility = if (wallpaperSource == StatePrefs.WALLPAPER_STATIC || !aerialInstalled) View.GONE else View.VISIBLE
+        aerialController = AerialVideoController(this, scope).apply {
+            setRotationIntervalMin(aerialIntervalMin)
         }
-        root.addView(videoSurfaceView, matchParent)
 
         staticController = StaticWallpaperController(
             context = this,
@@ -139,12 +139,42 @@ class MainActivity : Activity() {
             setEGLContextClientVersion(3)
             setEGLConfigChooser(8, 8, 8, 8, 0, 0)
             preserveEGLContextOnPause = true
-            holder.setFormat(PixelFormat.TRANSLUCENT)
-            setZOrderMediaOverlay(true)
+            holder.setFormat(PixelFormat.OPAQUE)
             setRenderer(object : GLSurfaceView.Renderer {
+                private var created = false
+                private var decoder: SurfaceTexture? = null
+                private var frameAvailable = AtomicBoolean()
+                private val matrix = FloatArray(16)
+                private val textureId = IntArray(1)
+
+                private fun createDecoderSurface() {
+                    GLES20.glGenTextures(1, textureId, 0)
+                    val target = GLES11Ext.GL_TEXTURE_EXTERNAL_OES
+                    GLES20.glBindTexture(target, textureId[0])
+                    GLES20.glTexParameteri(target, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+                    GLES20.glTexParameteri(target, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+                    GLES20.glTexParameteri(target, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+                    GLES20.glTexParameteri(target, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+                    val next = SurfaceTexture(textureId[0])
+                    // A queued callback from an old EGL context must not latch an empty image.
+                    val ready = AtomicBoolean()
+                    frameAvailable = ready
+                    next.setOnFrameAvailableListener { ready.set(true) }
+                    decoder = next
+                    runOnUiThread {
+                        if (isDestroyed) next.release() else aerialController.setOutput(next)
+                    }
+                }
+
                 override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
+                    decoder?.setOnFrameAvailableListener(null)
+                    decoder = null
+                    frameAvailable.set(false)
                     NativeBridge.nativeSurfaceCreated(nativeHandle)
-                    reuploadCachedAssets()
+                    // Startup already schedules the wallpaper. Only EGL loss invalidates it.
+                    val restoreWallpaper = created
+                    created = true
+                    reuploadCachedAssets(restoreWallpaper)
                 }
 
                 override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
@@ -154,7 +184,23 @@ class MainActivity : Activity() {
                 }
 
                 override fun onDrawFrame(gl: GL10?) {
-                    NativeBridge.nativeRenderFrame(nativeHandle, System.nanoTime())
+                    val now = System.nanoTime()
+                    if (wallpaperSource == StatePrefs.WALLPAPER_AERIAL && aerialInstalled) {
+                        if (decoder == null) createDecoderSurface()
+                        if (frameAvailable.getAndSet(false)) {
+                            val current = checkNotNull(decoder)
+                            current.updateTexImage()
+                            current.getTransformMatrix(matrix)
+                            NativeBridge.nativeVideoFrame(nativeHandle, textureId[0], matrix, now)
+                        }
+                    } else if (decoder != null) {
+                        decoder?.setOnFrameAvailableListener(null)
+                        decoder = null
+                        frameAvailable.set(false)
+                        GLES20.glDeleteTextures(1, textureId, 0)
+                        runOnUiThread { aerialController.setOutput(null) }
+                    }
+                    NativeBridge.nativeRenderFrame(nativeHandle, now)
                 }
             })
             renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
@@ -162,24 +208,6 @@ class MainActivity : Activity() {
         root.addView(glSurfaceView, matchParent)
         setContentView(root)
         pushDeviceStatus()
-
-        aerialController = AerialVideoController(
-            context = this,
-            surfaceView = videoSurfaceView,
-            scope = scope,
-            onRenderingChanged = { rendering ->
-                if (nativeHandle != 0L && wallpaperSource == StatePrefs.WALLPAPER_AERIAL) {
-                    NativeBridge.nativeSetVideoRendering(nativeHandle, rendering)
-                }
-            },
-            onBackdropFrame = { buf, w, h ->
-                if (nativeHandle != 0L && wallpaperSource == StatePrefs.WALLPAPER_AERIAL) {
-                    NativeBridge.nativeSubmitBackdropFrame(nativeHandle, buf, w, h)
-                }
-            },
-        ).apply {
-            setRotationIntervalMin(aerialIntervalMin)
-        }
 
         registerPackageReceiver()
         refreshApps()
@@ -226,7 +254,6 @@ class MainActivity : Activity() {
         if (syncPlayback && changed && wallpaperSource == StatePrefs.WALLPAPER_AERIAL && ::aerialController.isInitialized) {
             if (installed) {
                 if (activityStarted) {
-                    videoSurfaceView.visibility = View.VISIBLE
                     aerialController.setGridCovering(!NativeBridge.nativeIsVideoActive(nativeHandle))
                     aerialController.onStart()
                     if (activityResumed) {
@@ -235,7 +262,6 @@ class MainActivity : Activity() {
                 }
             } else {
                 aerialController.onStop()
-                videoSurfaceView.visibility = View.GONE
                 staticController.uploadBuiltInFallback()
             }
         }
@@ -253,7 +279,7 @@ class MainActivity : Activity() {
         if (wallpaperSource == StatePrefs.WALLPAPER_STATIC) {
             NativeBridge.nativeSetWallpaperMode(nativeHandle, wallpaperSource, initialWallpaperStatus(), staticPackCount)
             aerialController.onStop()
-            videoSurfaceView.visibility = View.GONE
+            aerialController.discardVideoCache()
             staticController.activate()
             if (activityResumed) {
                 staticController.onResume()
@@ -263,7 +289,6 @@ class MainActivity : Activity() {
             refreshAerialInstalled(syncPlayback = false)
             NativeBridge.nativeSetWallpaperMode(nativeHandle, wallpaperSource, "Aerial Views", staticPackCount)
             if (aerialInstalled) {
-                videoSurfaceView.visibility = View.VISIBLE
                 aerialController.setGridCovering(!NativeBridge.nativeIsVideoActive(nativeHandle))
                 aerialController.onStart()
                 if (activityResumed) {
@@ -271,15 +296,14 @@ class MainActivity : Activity() {
                 }
             } else {
                 aerialController.onStop()
-                videoSurfaceView.visibility = View.GONE
                 staticController.uploadBuiltInFallback()
             }
         }
     }
 
-    private fun reuploadCachedAssets() {
-        staticController.reuploadCurrent()
+    private fun reuploadCachedAssets(restoreWallpaper: Boolean) {
         scope.launch {
+            if (restoreWallpaper) staticController.reuploadCurrent()
             val apps = latestApps
             if (apps.isNotEmpty()) {
                 uploadAllTileArtAsync(apps)
@@ -461,11 +485,10 @@ class MainActivity : Activity() {
         if (wallpaperSource == StatePrefs.WALLPAPER_STATIC) {
             staticController.activate()
         } else if (aerialInstalled) {
-            videoSurfaceView.visibility = View.VISIBLE
+            aerialController.setGridCovering(!NativeBridge.nativeIsVideoActive(nativeHandle))
             aerialController.onStart()
         } else {
             aerialController.onStop()
-            videoSurfaceView.visibility = View.GONE
         }
     }
 
@@ -504,7 +527,7 @@ class MainActivity : Activity() {
 
     override fun onStop() {
         activityStarted = false
-        staticController.deactivate()
+        if (wallpaperSource == StatePrefs.WALLPAPER_STATIC) staticController.onStop()
         aerialController.onStop()
         super.onStop()
     }
@@ -669,7 +692,11 @@ class MainActivity : Activity() {
         super.onTrimMemory(level)
         if (level >= TRIM_MEMORY_UI_HIDDEN) {
             appCatalog.trimMemory()
-            NativeBridge.nativeTrimMemory(nativeHandle)
+            // Clearing the atlas recreates an equally sized texture on the next draw.
+            if (level > TRIM_MEMORY_UI_HIDDEN) {
+                aerialController.discardVideoCache()
+                NativeBridge.nativeTrimMemory(nativeHandle)
+            }
         }
     }
 

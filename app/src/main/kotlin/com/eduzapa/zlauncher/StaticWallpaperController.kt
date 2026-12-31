@@ -39,6 +39,8 @@ class StaticWallpaperController(
     private val packDir = File(appContext.filesDir, "static_pack")
     private val manifestFile = File(packDir, "manifest.json")
 
+    private var needsUpload = true
+    private var needsSync = true
     private var active = false
     private var resumed = false
     private var rotateIntervalMin = 5
@@ -66,12 +68,11 @@ class StaticWallpaperController(
 
     fun activate() {
         if (active) {
-            if (syncJob?.isActive != true && items.size <= 1) {
-                ensurePackDownloaded()
-            }
-            scheduleRotation()
+            if (needsUpload) uploadItemAsync(resolveCurrentItem(), crossfade = false)
+            if (needsSync) ensurePackDownloaded()
             return
         }
+        decodeJob?.cancel()
         active = true
         items = loadLocalInventory()
         val chosen = resolveCurrentItem()
@@ -88,11 +89,14 @@ class StaticWallpaperController(
 
     fun deactivate() {
         active = false
-        resumed = false
+        needsSync = true
+        onStop()
+    }
+
+    fun onStop() {
+        onPause()
         syncJob?.cancel()
         syncJob = null
-        rotateJob?.cancel()
-        rotateJob = null
         decodeJob?.cancel()
         decodeJob = null
     }
@@ -137,6 +141,8 @@ class StaticWallpaperController(
     }
 
     fun reuploadCurrent() {
+        needsUpload = true
+        if (decodeJob?.isActive == true) return
         if (active) {
             val item = resolveCurrentItem()
             uploadItemAsync(item, crossfade = false)
@@ -146,17 +152,16 @@ class StaticWallpaperController(
     }
 
     fun uploadBuiltInFallback() {
-        scope.launch(Dispatchers.IO) {
+        decodeJob?.cancel()
+        val reqW = targetW
+        val reqH = targetH
+        decodeJob = scope.launch(Dispatchers.IO) {
             runCatching {
-                val opts = BitmapFactory.Options().apply { inSampleSize = 4 }
-                val bmp = BitmapFactory.decodeResource(appContext.resources, R.raw.default_wallpaper, opts)
-                    ?: return@runCatching
-                val rgba = AppCatalog.bitmapToRgba(bmp)
-                val w = bmp.width
-                val h = bmp.height
-                bmp.recycle()
-                onSubmitWallpaper(rgba, w, h, false)
+                // Same screen-sized decode as Static mode: never upscale a subsampled copy.
+                val decoded = decodeAdaptive(builtInItem(), reqW, reqH)
+                if (isActive) onSubmitWallpaper(decoded.rgba, decoded.width, decoded.height, false)
             }.onFailure {
+                if (it is CancellationException) throw it
                 Log.w(TAG, "Failed to decode built-in wallpaper fallback", it)
             }
         }
@@ -182,6 +187,7 @@ class StaticWallpaperController(
 
     private fun uploadItemAsync(item: WallpaperItem, crossfade: Boolean) {
         decodeJob?.cancel()
+        needsUpload = true
         val reqW = targetW
         val reqH = targetH
         decodeJob = scope.launch(Dispatchers.IO) {
@@ -191,13 +197,15 @@ class StaticWallpaperController(
                     Log.w(TAG, "Failed to decode static wallpaper ${item.id}", it)
                 }
                 .getOrNull() ?: return@launch
-            if (!isActive || !active) return@launch
+            if (!isActive) return@launch
             onSubmitWallpaper(decoded.rgba, decoded.width, decoded.height, crossfade)
+            withContext(Dispatchers.Main.immediate) { needsUpload = false }
         }
     }
 
     private fun ensurePackDownloaded() {
         if (syncJob?.isActive == true) return
+        needsSync = true
         syncJob = scope.launch {
             val wasBuiltIn = currentId.isEmpty() || currentId == BUILTIN_ID
             try {
@@ -222,6 +230,7 @@ class StaticWallpaperController(
                     items = listOf(builtInItem()) + entries.map {
                         WallpaperItem(it.id, it.title, it.fileName, File(packDir, it.fileName))
                     }
+                    needsSync = false
                     if (wasBuiltIn && items.size > 1) {
                         val first = items[1]
                         currentId = first.id
@@ -259,6 +268,7 @@ class StaticWallpaperController(
 
                 withContext(Dispatchers.IO) { writeFileAtomic(manifestFile, manifestBytes) }
                 items = buildCurrentList(entries)
+                needsSync = false
                 onStatusChanged(packCountStatus(items.size), items.size)
                 scheduleRotation()
                 Log.i(TAG, "Static Pack ready: ${items.size} wallpapers")
@@ -372,7 +382,12 @@ class StaticWallpaperController(
     }
 
     private fun decodeAdaptive(item: WallpaperItem, reqW: Int, reqH: Int): DecodedImage {
-        val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        // inScaled=false: res/raw has no density qualifier, so decodeResource would otherwise
+        // treat the JPEG as mdpi and upscale it to the TV density before we downscale it again.
+        val boundsOpts = BitmapFactory.Options().apply {
+            inJustDecodeBounds = true
+            inScaled = false
+        }
         val local = item.localFile
         if (local != null) {
             BitmapFactory.decodeFile(local.absolutePath, boundsOpts)
@@ -392,6 +407,7 @@ class StaticWallpaperController(
 
         val decodeOpts = BitmapFactory.Options().apply {
             inSampleSize = sampleSize
+            inScaled = false
             inPreferredConfig = Bitmap.Config.ARGB_8888
         }
         val decoded = if (local != null) {

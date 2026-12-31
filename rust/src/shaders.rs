@@ -1,17 +1,18 @@
-//! GLSL ES 3.00 shaders tuned for ARM Mali-G52 (mediump ALU, uniform u_aa,
-//! branch-gated exterior/interior SDFs, zero fwidth, premultiplied RGBA output).
+//! GLSL ES 1.00 shaders compatible with OpenGL ES 2.0 and 3.x (Mali-4xx fp16-safe,
+//! Mali-G52 mediump ALU, uniform u_aa, branch-gated SDFs, zero fwidth, premultiplied RGBA).
 
-pub const SDF_CARD_VERT: &str = r#"#version 300 es
+pub const SDF_CARD_VERT: &str = r#"#version 100
 precision highp float;
 
-layout(location = 0) in vec2 a_pos;
+attribute vec2 a_pos;
 
 uniform vec2 u_canvas;
 uniform vec4 u_rect;      // x, y, w, h in virtual dp
 uniform float u_margin;   // extra quad margin outside card for shadow/glow
 uniform vec2 u_tilt;      // subtle perspective tilt (x, y)
 
-out vec2 v_local;         // coordinates in card space [0..w, 0..h]
+varying vec2 v_p;         // centered coordinates in card space [-w/2..w/2, -h/2..h/2]
+varying vec2 v_uv;        // normalized card space [0..1, 0..1]
 
 vec2 apply_tilt(vec2 pos, vec2 center, vec2 half_size, vec2 tilt) {
     vec2 rel = (pos - center) / max(half_size, vec2(1.0));
@@ -22,7 +23,9 @@ vec2 apply_tilt(vec2 pos, vec2 center, vec2 half_size, vec2 tilt) {
 
 void main() {
     vec2 padded_pos = u_rect.xy - vec2(u_margin) + a_pos * (u_rect.zw + vec2(u_margin * 2.0));
-    v_local = padded_pos - u_rect.xy;
+    vec2 local = padded_pos - u_rect.xy;
+    v_p = local - u_rect.zw * 0.5;
+    v_uv = local / max(u_rect.zw, vec2(1.0));
     vec2 center = u_rect.xy + u_rect.zw * 0.5;
     vec2 final_pos = apply_tilt(padded_pos, center, u_rect.zw * 0.5, u_tilt);
     vec2 ndc = vec2(
@@ -33,14 +36,20 @@ void main() {
 }
 "#;
 
-pub const SDF_CARD_FRAG: &str = r#"#version 300 es
+pub const SDF_CARD_FRAG: &str = r#"#version 100
 precision mediump float;
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+#define HP highp
+#else
+#define HP mediump
+#endif
 
-in highp vec2 v_local;
+varying HP vec2 v_p;
+varying vec2 v_uv;
 
-uniform highp vec2 u_size;
-uniform highp float u_radius;
-uniform highp float u_aa;
+uniform HP vec2 u_size;
+uniform HP float u_radius;
+uniform HP float u_aa;
 uniform vec4 u_top_color;    // straight RGBA
 uniform vec4 u_bot_color;    // straight RGBA
 uniform float u_fill_alpha;
@@ -55,24 +64,26 @@ uniform float u_shadow_drop_y;
 uniform vec3 u_glow_color;
 uniform float u_glow_alpha;
 
-out vec4 frag_color;
-
-highp float rounded_box_sdf(highp vec2 p, highp vec2 half_ext, highp float r) {
-    highp vec2 q = abs(p) - half_ext + vec2(r);
+HP float rounded_box_sdf(HP vec2 p, HP vec2 half_ext, HP float r) {
+    HP vec2 q = abs(p) - half_ext + vec2(r);
+#ifdef GL_FRAGMENT_PRECISION_HIGH
     return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+#else
+    return length(max(q, 0.0) * 0.0625) * 16.0 + min(max(q.x, q.y), 0.0) - r;
+#endif
 }
 
 void main() {
-    highp vec2 half_ext = u_size * 0.5;
-    highp float r = min(u_radius, min(half_ext.x, half_ext.y));
-    highp vec2 p = v_local - half_ext;
-    highp float dist = rounded_box_sdf(p, half_ext, r);
+    HP vec2 half_ext = u_size * 0.5;
+    HP float r = min(u_radius, min(half_ext.x, half_ext.y));
+    HP vec2 p = v_p;
+    HP float dist = rounded_box_sdf(p, half_ext, r);
 
     vec4 acc = vec4(0.0);
 
     // Exterior shadow: symmetric diffuse falloff, skipped entirely for interior pixels.
     if (dist > -u_aa && u_shadow_alpha > 0.001 && u_shadow_blur > 0.1) {
-        highp float sdist = rounded_box_sdf(p - vec2(0.0, u_shadow_drop_y), half_ext, r);
+        HP float sdist = rounded_box_sdf(p - vec2(0.0, u_shadow_drop_y), half_ext, r);
         float sh = 1.0 - smoothstep(-u_shadow_blur * 0.70, u_shadow_blur, sdist);
         float outside = smoothstep(-u_aa, u_aa, dist);
         float sa = sh * sh * sh * u_shadow_alpha * outside;
@@ -93,7 +104,7 @@ void main() {
     // Interior fill + sheen: skipped entirely for exterior shadow/glow pixels.
     if (dist < u_aa && u_fill_alpha > 0.001) {
         float card_mask = 1.0 - smoothstep(-u_aa, u_aa, dist);
-        float vy = clamp(v_local.y / max(u_size.y, 1.0), 0.0, 1.0);
+        float vy = clamp(v_uv.y, 0.0, 1.0);
         vec4 fill = mix(u_top_color, u_bot_color, vy);
         float fa = fill.a * u_fill_alpha * card_mask;
         vec3 frgb = fill.rgb * fa;
@@ -111,7 +122,7 @@ void main() {
         float edge_w = u_rim_width + u_aa;
         if (d_rim < edge_w) {
             float rim_band = 1.0 - smoothstep(0.0, edge_w, d_rim);
-            vec2 uv = clamp(v_local / max(u_size, vec2(1.0)), 0.0, 1.0);
+            vec2 uv = clamp(v_uv, 0.0, 1.0);
             float diag = (uv.x + uv.y) * 0.5;
             float rim_i = mix(u_rim_bright, u_rim_dim, smoothstep(0.0, 0.55, diag));
             rim_i = mix(rim_i, (u_rim_bright + u_rim_dim) * 0.42, smoothstep(0.55, 1.0, diag));
@@ -120,26 +131,29 @@ void main() {
         }
     }
 
-    frag_color = acc;
+    gl_FragColor = acc;
 }
 "#;
 
-pub const GLASS_VERT: &str = r#"#version 300 es
+pub const GLASS_VERT: &str = r#"#version 100
 precision highp float;
 
-layout(location = 0) in vec2 a_pos;
+attribute vec2 a_pos;
 
 uniform vec2 u_canvas;
 uniform vec4 u_rect;
 uniform float u_margin;
 
-out vec2 v_local;
-out vec2 v_canvas_pos;
+varying vec2 v_p;
+varying vec2 v_uv;
+varying vec2 v_bg_uv;
 
 void main() {
     vec2 padded = u_rect.xy - vec2(u_margin) + a_pos * (u_rect.zw + vec2(u_margin * 2.0));
-    v_local = padded - u_rect.xy;
-    v_canvas_pos = padded;
+    vec2 local = padded - u_rect.xy;
+    v_p = local - u_rect.zw * 0.5;
+    v_uv = local / max(u_rect.zw, vec2(1.0));
+    v_bg_uv = vec2(padded.x / u_canvas.x, 1.0 - padded.y / u_canvas.y);
     vec2 ndc = vec2(
         (padded.x / u_canvas.x) * 2.0 - 1.0,
         1.0 - (padded.y / u_canvas.y) * 2.0
@@ -148,16 +162,21 @@ void main() {
 }
 "#;
 
-pub const GLASS_FRAG: &str = r#"#version 300 es
+pub const GLASS_FRAG: &str = r#"#version 100
 precision mediump float;
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+#define HP highp
+#else
+#define HP mediump
+#endif
 
-in highp vec2 v_local;
-in highp vec2 v_canvas_pos;
+varying HP vec2 v_p;
+varying vec2 v_uv;
+varying vec2 v_bg_uv;
 
-uniform highp vec2 u_canvas;
-uniform highp vec2 u_size;
-uniform highp float u_radius;
-uniform highp float u_aa;
+uniform HP vec2 u_size;
+uniform HP float u_radius;
+uniform HP float u_aa;
 uniform sampler2D u_blur;
 uniform float u_has_backdrop;
 uniform float u_tint;          // darkening alpha on glass (0.18..0.68)
@@ -168,24 +187,26 @@ uniform float u_shadow_blur;
 uniform float u_shadow_drop_y;
 uniform float u_sheen_alpha;
 
-out vec4 frag_color;
-
-highp float rounded_box_sdf(highp vec2 p, highp vec2 half_ext, highp float r) {
-    highp vec2 q = abs(p) - half_ext + vec2(r);
+HP float rounded_box_sdf(HP vec2 p, HP vec2 half_ext, HP float r) {
+    HP vec2 q = abs(p) - half_ext + vec2(r);
+#ifdef GL_FRAGMENT_PRECISION_HIGH
     return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+#else
+    return length(max(q, 0.0) * 0.0625) * 16.0 + min(max(q.x, q.y), 0.0) - r;
+#endif
 }
 
 void main() {
-    highp vec2 half_ext = u_size * 0.5;
-    highp float r = min(u_radius, min(half_ext.x, half_ext.y));
-    highp vec2 p = v_local - half_ext;
-    highp float dist = rounded_box_sdf(p, half_ext, r);
+    HP vec2 half_ext = u_size * 0.5;
+    HP float r = min(u_radius, min(half_ext.x, half_ext.y));
+    HP vec2 p = v_p;
+    HP float dist = rounded_box_sdf(p, half_ext, r);
 
     vec4 acc = vec4(0.0);
 
     // Exterior floating shadow: skipped for interior pixels.
     if (dist > -u_aa && u_shadow_alpha > 0.001 && u_shadow_blur > 0.1) {
-        highp float sdist = rounded_box_sdf(p - vec2(0.0, u_shadow_drop_y), half_ext, r);
+        HP float sdist = rounded_box_sdf(p - vec2(0.0, u_shadow_drop_y), half_ext, r);
         float sh = 1.0 - smoothstep(-u_shadow_blur * 0.15, u_shadow_blur, sdist);
         float outside = smoothstep(-u_aa, u_aa, dist);
         float sa = sh * sh * sh * u_shadow_alpha * outside * u_alpha;
@@ -195,18 +216,17 @@ void main() {
     // Interior luminous Liquid Glass: subtle edge-lensing refraction + adaptive frost.
     if (dist < u_aa) {
         float mask = 1.0 - smoothstep(-u_aa, u_aa, dist);
-        vec2 n_dir = p / max(half_ext, vec2(1.0));
+        vec2 n_dir = v_uv * 2.0 - 1.0;
         float edge_zone = clamp(1.0 + dist / 18.0, 0.0, 1.0);
         vec3 base_rgb;
         float base_a;
         if (u_has_backdrop > 0.5) {
             vec2 bg_uv = clamp(
-                vec2(v_canvas_pos.x / u_canvas.x, 1.0 - v_canvas_pos.y / u_canvas.y)
-                    - n_dir * (edge_zone * edge_zone * 0.012),
+                v_bg_uv - n_dir * (edge_zone * edge_zone * 0.012),
                 0.0,
                 1.0
             );
-            vec3 bg = texture(u_blur, bg_uv).rgb;
+            vec3 bg = texture2D(u_blur, bg_uv).rgb;
             float luma = dot(bg, vec3(0.299, 0.587, 0.114));
             base_rgb = clamp(bg * (1.0 - u_tint * 0.55) + vec3(0.065 + luma * 0.11), 0.0, 1.0);
             base_a = clamp(0.95 + u_tint * 0.08, 0.95, 0.98);
@@ -215,7 +235,7 @@ void main() {
             base_a = 0.84;
         }
 
-        float vy = clamp(v_local.y / max(u_size.y, 1.0), 0.0, 1.0);
+        float vy = clamp(v_uv.y, 0.0, 1.0);
         float sheen = (1.0 - smoothstep(0.0, 0.38, vy)) * u_sheen_alpha;
         float caustic = edge_zone * edge_zone * edge_zone * 0.03 * u_rim_strength;
         vec3 glass_rgb = clamp(base_rgb * (1.0 - sheen) + vec3(sheen + caustic), 0.0, 1.0);
@@ -230,8 +250,8 @@ void main() {
         if (d_rim < edge_w) {
             float mask = 1.0 - smoothstep(-u_aa, u_aa, dist);
             float rim_band = (1.0 - smoothstep(0.0, edge_w, d_rim)) * mask;
-            float vy = clamp(v_local.y / max(u_size.y, 1.0), 0.0, 1.0);
-            vec2 n_dir = p / max(half_ext, vec2(1.0));
+            float vy = clamp(v_uv.y, 0.0, 1.0);
+            vec2 n_dir = v_uv * 2.0 - 1.0;
             float corner_glint = clamp(abs(n_dir.x * n_dir.y) * 1.4, 0.0, 1.0);
             float ri = (mix(0.32, 0.11, vy) + corner_glint * 0.12) * u_rim_strength;
             float ra = clamp(rim_band * ri * u_alpha, 0.0, 1.0);
@@ -239,30 +259,33 @@ void main() {
         }
     }
 
-    frag_color = acc;
+    gl_FragColor = acc;
 }
 "#;
 
 /// Ultra-fast single-draw-call shader for unfocused full-bleed banner tiles.
 /// Combines rounded-corner texture sampling + cheap exterior resting shadow (1 SDF total).
-pub const FAST_TILE_VERT: &str = r#"#version 300 es
+pub const FAST_TILE_VERT: &str = r#"#version 100
 precision highp float;
 
-layout(location = 0) in vec2 a_pos;
+attribute vec2 a_pos;
 
 uniform vec2 u_canvas;
 uniform vec4 u_rect;      // x, y, w, h in virtual dp
 uniform vec4 u_uv_rect;   // cover-crop UV rect (u0, v0, u_scale, v_scale)
 uniform float u_margin;
 
-out vec2 v_local;
-out vec2 v_uv;
+varying vec2 v_p;
+varying vec2 v_uv;
+varying float v_ny;
 
 void main() {
     vec2 padded = u_rect.xy - vec2(u_margin) + a_pos * (u_rect.zw + vec2(u_margin * 2.0));
-    v_local = padded - u_rect.xy;
-    vec2 card_uv = v_local / max(u_rect.zw, vec2(1.0));
+    vec2 local = padded - u_rect.xy;
+    v_p = local - u_rect.zw * 0.5;
+    vec2 card_uv = local / max(u_rect.zw, vec2(1.0));
     v_uv = u_uv_rect.xy + card_uv * u_uv_rect.zw;
+    v_ny = clamp(v_p.y / max(u_rect.w * 0.5, 1.0), -1.0, 1.0);
     vec2 ndc = vec2(
         (padded.x / u_canvas.x) * 2.0 - 1.0,
         1.0 - (padded.y / u_canvas.y) * 2.0
@@ -271,35 +294,42 @@ void main() {
 }
 "#;
 
-pub const FAST_TILE_FRAG: &str = r#"#version 300 es
+pub const FAST_TILE_FRAG: &str = r#"#version 100
 precision mediump float;
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+#define HP highp
+#else
+#define HP mediump
+#endif
 
-in highp vec2 v_local;
-in highp vec2 v_uv;
+varying HP vec2 v_p;
+varying vec2 v_uv;
+varying float v_ny;
 
 uniform sampler2D u_tex;
-uniform highp vec2 u_size;
-uniform highp float u_radius;
-uniform highp float u_aa;
+uniform HP vec2 u_size;
+uniform HP float u_radius;
+uniform HP float u_aa;
 uniform float u_alpha;
 
-out vec4 frag_color;
-
-highp float rounded_box_sdf(highp vec2 p, highp vec2 half_ext, highp float r) {
-    highp vec2 q = abs(p) - half_ext + vec2(r);
+HP float rounded_box_sdf(HP vec2 p, HP vec2 half_ext, HP float r) {
+    HP vec2 q = abs(p) - half_ext + vec2(r);
+#ifdef GL_FRAGMENT_PRECISION_HIGH
     return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+#else
+    return length(max(q, 0.0) * 0.0625) * 16.0 + min(max(q.x, q.y), 0.0) - r;
+#endif
 }
 
 void main() {
-    highp vec2 half_ext = u_size * 0.5;
-    highp float r = min(u_radius, min(half_ext.x, half_ext.y));
-    highp vec2 p = v_local - half_ext;
-    highp float dist = rounded_box_sdf(p, half_ext, r);
+    HP vec2 half_ext = u_size * 0.5;
+    HP float r = min(u_radius, min(half_ext.x, half_ext.y));
+    HP float dist = rounded_box_sdf(v_p, half_ext, r);
 
     vec4 acc = vec4(0.0);
     if (dist > -u_aa) {
         // Cheap directional resting shadow from shifted SDF approximation (zero 2nd SDF).
-        float sdist = dist - clamp(p.y / max(half_ext.y, 1.0), -1.0, 1.0) * 1.5;
+        float sdist = dist - v_ny * 1.5;
         float sh = clamp(1.0 - sdist / 8.5, 0.0, 1.0);
         float outside = smoothstep(-u_aa, u_aa, dist);
         float sa = sh * sh * 0.28 * outside * u_alpha;
@@ -308,22 +338,22 @@ void main() {
 
     if (dist < u_aa) {
         float inside = 1.0 - smoothstep(-u_aa, u_aa, dist);
-        vec4 tex = texture(u_tex, v_uv);
+        vec4 tex = texture2D(u_tex, v_uv);
         float a = u_alpha * inside;
         vec4 card = vec4(tex.rgb * a, tex.a * a);
         acc = card + acc * (1.0 - card.a);
     }
 
-    frag_color = acc;
+    gl_FragColor = acc;
 }
 "#;
 
 /// Fast full-screen blurred backdrop shader for the App Grid (single texture tap, zero SDF).
-pub const BACKDROP_VERT: &str = r#"#version 300 es
+pub const BACKDROP_VERT: &str = r#"#version 100
 precision highp float;
 
-layout(location = 0) in vec2 a_pos;
-out vec2 v_uv;
+attribute vec2 a_pos;
+varying vec2 v_uv;
 
 void main() {
     v_uv = vec2(a_pos.x, 1.0 - a_pos.y);
@@ -331,37 +361,40 @@ void main() {
 }
 "#;
 
-pub const BACKDROP_FRAG: &str = r#"#version 300 es
+pub const BACKDROP_FRAG: &str = r#"#version 100
 precision mediump float;
 
-in vec2 v_uv;
+varying vec2 v_uv;
 uniform sampler2D u_tex;
 uniform float u_has_backdrop;
 uniform float u_tint;
 uniform float u_alpha;
 
-out vec4 frag_color;
-
 void main() {
-    vec3 rgb = (u_has_backdrop > 0.5)
-        ? texture(u_tex, v_uv).rgb * (1.0 - u_tint)
-        : vec3(0.08, 0.085, 0.105);
-    frag_color = vec4(rgb * u_alpha, u_alpha);
+    vec3 rgb;
+    if (u_has_backdrop > 0.5) {
+        rgb = texture2D(u_tex, v_uv).rgb * (1.0 - u_tint);
+    } else {
+        rgb = vec3(0.08, 0.085, 0.105);
+    }
+    gl_FragColor = vec4(rgb * u_alpha, u_alpha);
 }
 "#;
 
-pub const TILE_TEX_VERT: &str = r#"#version 300 es
+pub const TILE_TEX_VERT: &str = r#"#version 100
 precision highp float;
 
-layout(location = 0) in vec2 a_pos;
+attribute vec2 a_pos;
 
 uniform vec2 u_canvas;
 uniform vec4 u_rect;      // x, y, w, h in dp
 uniform vec4 u_uv_rect;   // u0, v0, u_scale, v_scale
 uniform vec2 u_tilt;      // tilt impulse
 
-out vec2 v_uv;
-out vec2 v_local;
+varying vec2 v_uv;
+varying vec2 v_card_uv;
+varying vec2 v_p;
+varying float v_lx;
 
 vec2 apply_tilt(vec2 pos, vec2 center, vec2 half_size, vec2 tilt) {
     vec2 rel = (pos - center) / max(half_size, vec2(1.0));
@@ -372,7 +405,9 @@ vec2 apply_tilt(vec2 pos, vec2 center, vec2 half_size, vec2 tilt) {
 
 void main() {
     vec2 pos = u_rect.xy + a_pos * u_rect.zw;
-    v_local = a_pos * u_rect.zw;
+    v_card_uv = a_pos;
+    v_p = (a_pos - vec2(0.5)) * u_rect.zw;
+    v_lx = 0.45 + u_tilt.x * 0.16;
     v_uv = u_uv_rect.xy + a_pos * u_uv_rect.zw;
     vec2 center = u_rect.xy + u_rect.zw * 0.5;
     vec2 final_pos = apply_tilt(pos, center, u_rect.zw * 0.5, u_tilt);
@@ -384,49 +419,56 @@ void main() {
 }
 "#;
 
-pub const TILE_TEX_FRAG: &str = r#"#version 300 es
+pub const TILE_TEX_FRAG: &str = r#"#version 100
 precision mediump float;
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+#define HP highp
+#else
+#define HP mediump
+#endif
 
-in highp vec2 v_uv;
-in highp vec2 v_local;
+varying vec2 v_uv;
+varying vec2 v_card_uv;
+varying HP vec2 v_p;
+varying float v_lx;
 
 uniform sampler2D u_tex;
-uniform highp vec2 u_size;
-uniform highp float u_radius;
-uniform highp float u_aa;
-uniform highp vec2 u_tilt;
+uniform HP vec2 u_size;
+uniform HP float u_radius;
+uniform HP float u_aa;
 uniform float u_alpha;
 uniform float u_specular; // 0..1 glossy glass sheen + specular rim on focus
 
-out vec4 frag_color;
-
-highp float rounded_box_sdf(highp vec2 p, highp vec2 half_ext, highp float r) {
-    highp vec2 q = abs(p) - half_ext + vec2(r);
+HP float rounded_box_sdf(HP vec2 p, HP vec2 half_ext, HP float r) {
+    HP vec2 q = abs(p) - half_ext + vec2(r);
+#ifdef GL_FRAGMENT_PRECISION_HIGH
     return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+#else
+    return length(max(q, 0.0) * 0.0625) * 16.0 + min(max(q.x, q.y), 0.0) - r;
+#endif
 }
 
 void main() {
     float mask = 1.0;
-    highp float dist = -100.0;
+    HP float dist = -100.0;
     if (u_radius > 0.1) {
-        highp vec2 half_ext = u_size * 0.5;
-        highp float r = min(u_radius, min(half_ext.x, half_ext.y));
-        dist = rounded_box_sdf(v_local - half_ext, half_ext, r);
+        HP vec2 half_ext = u_size * 0.5;
+        HP float r = min(u_radius, min(half_ext.x, half_ext.y));
+        dist = rounded_box_sdf(v_p, half_ext, r);
         mask = 1.0 - smoothstep(-u_aa, u_aa, dist);
         if (mask <= 0.001) {
             discard;
         }
     }
 
-    vec4 tex = texture(u_tex, v_uv);
+    vec4 tex = texture2D(u_tex, v_uv);
     float a = u_alpha * mask;
     vec3 rgb = tex.rgb * a;
     float out_a = tex.a * a;
 
     if (u_specular > 0.001 && out_a > 0.001) {
-        vec2 uv = clamp(v_local / max(u_size, vec2(1.0)), 0.0, 1.0);
-        float lx = 0.45 + u_tilt.x * 0.16;
-        float top_gloss = (1.0 - smoothstep(0.0, 0.62, uv.y * 0.85 + abs(uv.x - lx) * 0.35)) * 0.18 * u_specular * out_a;
+        vec2 uv = clamp(v_card_uv, 0.0, 1.0);
+        float top_gloss = (1.0 - smoothstep(0.0, 0.62, uv.y * 0.85 + abs(uv.x - v_lx) * 0.35)) * 0.18 * u_specular * out_a;
         rgb += vec3(top_gloss);
         if (u_radius > 0.1 && dist > -2.0) {
             float d_rim = abs(dist + 0.40);
@@ -437,16 +479,16 @@ void main() {
         }
     }
 
-    frag_color = vec4(rgb, out_a);
+    gl_FragColor = vec4(rgb, out_a);
 }
 "#;
 
-pub const FULLSCREEN_VERT: &str = r#"#version 300 es
+pub const FULLSCREEN_VERT: &str = r#"#version 100
 precision highp float;
 
-layout(location = 0) in vec2 a_pos;
+attribute vec2 a_pos;
 uniform float u_flip_y;
-out vec2 v_uv;
+varying vec2 v_uv;
 
 void main() {
     v_uv = vec2(a_pos.x, u_flip_y > 0.5 ? (1.0 - a_pos.y) : a_pos.y);
@@ -454,83 +496,77 @@ void main() {
 }
 "#;
 
-pub const BLUR_DOWN_FRAG: &str = r#"#version 300 es
+pub const BLUR_DOWN_FRAG: &str = r#"#version 100
 precision mediump float;
 
-in vec2 v_uv;
+varying vec2 v_uv;
 uniform sampler2D u_tex;
 uniform vec2 u_halfpixel;
 uniform float u_offset;
 
-out vec4 frag_color;
-
 void main() {
     vec2 o = u_halfpixel * u_offset;
-    vec4 sum = texture(u_tex, v_uv) * 4.0;
-    sum += texture(u_tex, v_uv - o);
-    sum += texture(u_tex, v_uv + o);
-    sum += texture(u_tex, v_uv + vec2(o.x, -o.y));
-    sum += texture(u_tex, v_uv - vec2(o.x, -o.y));
-    frag_color = sum / 8.0;
+    vec4 sum = texture2D(u_tex, v_uv) * 4.0;
+    sum += texture2D(u_tex, v_uv - o);
+    sum += texture2D(u_tex, v_uv + o);
+    sum += texture2D(u_tex, v_uv + vec2(o.x, -o.y));
+    sum += texture2D(u_tex, v_uv - vec2(o.x, -o.y));
+    gl_FragColor = sum / 8.0;
 }
 "#;
 
-pub const BLUR_UP_FRAG: &str = r#"#version 300 es
+pub const BLUR_UP_FRAG: &str = r#"#version 100
 precision mediump float;
 
-in vec2 v_uv;
+varying vec2 v_uv;
 uniform sampler2D u_tex;
 uniform vec2 u_halfpixel;
 uniform float u_offset;
 
-out vec4 frag_color;
-
 void main() {
     vec2 o = u_halfpixel * u_offset;
-    vec4 sum = texture(u_tex, v_uv + vec2(-o.x * 2.0, 0.0));
-    sum += texture(u_tex, v_uv + vec2(-o.x, o.y)) * 2.0;
-    sum += texture(u_tex, v_uv + vec2(0.0, o.y * 2.0));
-    sum += texture(u_tex, v_uv + vec2(o.x, o.y)) * 2.0;
-    sum += texture(u_tex, v_uv + vec2(o.x * 2.0, 0.0));
-    sum += texture(u_tex, v_uv + vec2(o.x, -o.y)) * 2.0;
-    sum += texture(u_tex, v_uv + vec2(0.0, -o.y * 2.0));
-    sum += texture(u_tex, v_uv + vec2(-o.x, -o.y)) * 2.0;
-    frag_color = sum / 12.0;
+    vec4 sum = texture2D(u_tex, v_uv + vec2(-o.x * 2.0, 0.0));
+    sum += texture2D(u_tex, v_uv + vec2(-o.x, o.y)) * 2.0;
+    sum += texture2D(u_tex, v_uv + vec2(0.0, o.y * 2.0));
+    sum += texture2D(u_tex, v_uv + vec2(o.x, o.y)) * 2.0;
+    sum += texture2D(u_tex, v_uv + vec2(o.x * 2.0, 0.0));
+    sum += texture2D(u_tex, v_uv + vec2(o.x, -o.y)) * 2.0;
+    sum += texture2D(u_tex, v_uv + vec2(0.0, -o.y * 2.0));
+    sum += texture2D(u_tex, v_uv + vec2(-o.x, -o.y)) * 2.0;
+    gl_FragColor = sum / 12.0;
 }
 "#;
 
-/// Pre-blends `u_blur_prev` and `u_blur_curr` and applies saturation boost in a tiny 160x90 FBO.
-pub const BLUR_MIX_FRAG: &str = r#"#version 300 es
+/// Pre-blends `u_blur_prev` and `u_blur_curr` and applies saturation boost in a tiny blur FBO.
+pub const BLUR_MIX_FRAG: &str = r#"#version 100
 precision mediump float;
 
-in vec2 v_uv;
+varying vec2 v_uv;
 uniform sampler2D u_blur_prev;
 uniform sampler2D u_blur_curr;
 uniform float u_blend;
 uniform float u_sat;
 
-out vec4 frag_color;
-
 void main() {
-    vec3 c0 = texture(u_blur_prev, v_uv).rgb;
-    vec3 c1 = texture(u_blur_curr, v_uv).rgb;
+    vec3 c0 = texture2D(u_blur_prev, v_uv).rgb;
+    vec3 c1 = texture2D(u_blur_curr, v_uv).rgb;
     vec3 c = mix(c0, c1, clamp(u_blend, 0.0, 1.0));
     float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
     vec3 sat = clamp(mix(vec3(l), c, u_sat), 0.0, 1.0);
-    frag_color = vec4(sat, 1.0);
+    gl_FragColor = vec4(sat, 1.0);
 }
 "#;
 
-pub const TEXT_VERT: &str = r#"#version 300 es
+pub const TEXT_VERT: &str = r#"#version 100
 precision highp float;
 
-layout(location = 0) in vec2 a_pos;
-layout(location = 1) in vec2 a_uv;
+attribute vec2 a_pos;
+attribute vec2 a_uv;
 
 uniform vec2 u_canvas;
 uniform vec2 u_offset;
 
-out vec2 v_uv;
+varying vec2 v_uv;
 
 void main() {
     v_uv = a_uv;
@@ -543,27 +579,25 @@ void main() {
 }
 "#;
 
-pub const TEXT_FRAG: &str = r#"#version 300 es
+pub const TEXT_FRAG: &str = r#"#version 100
 precision mediump float;
 
-in vec2 v_uv;
+varying vec2 v_uv;
 uniform sampler2D u_atlas;
 uniform vec4 u_color; // straight RGBA
 
-out vec4 frag_color;
-
 void main() {
-    float cov = texture(u_atlas, v_uv).r;
+    float cov = texture2D(u_atlas, v_uv).a;
     float a = cov * u_color.a;
-    frag_color = vec4(u_color.rgb * a, a);
+    gl_FragColor = vec4(u_color.rgb * a, a);
 }
 "#;
 
 /// Ultra-cheap flat-color quad shader (scrims, 1dp dividers; zero SDF ALU).
-pub const SOLID_VERT: &str = r#"#version 300 es
+pub const SOLID_VERT: &str = r#"#version 100
 precision highp float;
 
-layout(location = 0) in vec2 a_pos;
+attribute vec2 a_pos;
 
 uniform vec2 u_canvas;
 uniform vec4 u_rect; // x, y, w, h in virtual dp
@@ -578,26 +612,24 @@ void main() {
 }
 "#;
 
-pub const SOLID_FRAG: &str = r#"#version 300 es
+pub const SOLID_FRAG: &str = r#"#version 100
 precision mediump float;
 
 uniform vec4 u_color; // premultiplied RGBA
 
-out vec4 frag_color;
-
 void main() {
-    frag_color = u_color;
+    gl_FragColor = u_color;
 }
 "#;
 
 /// Ultra-cheap full-screen wallpaper shader with optional single-pass crossfade (zero SDF).
-pub const WALLPAPER_VERT: &str = r#"#version 300 es
+pub const WALLPAPER_VERT: &str = r#"#version 100
 precision highp float;
 
-layout(location = 0) in vec2 a_pos;
+attribute vec2 a_pos;
 uniform vec4 u_uv_rect;
-out vec2 v_uv;
-out float v_norm_y;
+varying vec2 v_uv;
+varying float v_norm_y;
 
 void main() {
     v_uv = u_uv_rect.xy + a_pos * u_uv_rect.zw;
@@ -606,11 +638,11 @@ void main() {
 }
 "#;
 
-pub const WALLPAPER_FRAG: &str = r#"#version 300 es
+pub const WALLPAPER_FRAG: &str = r#"#version 100
 precision mediump float;
 
-in vec2 v_uv;
-in float v_norm_y;
+varying vec2 v_uv;
+varying float v_norm_y;
 uniform sampler2D u_tex0;
 uniform sampler2D u_tex1;
 uniform float u_blend;
@@ -618,25 +650,29 @@ uniform float u_alpha;
 uniform float u_top_dim;
 uniform float u_dim_cutoff;
 
-out vec4 frag_color;
-
 void main() {
-    vec3 c = (u_blend > 0.001 && u_blend < 0.999)
-        ? mix(texture(u_tex0, v_uv).rgb, texture(u_tex1, v_uv).rgb, u_blend)
-        : texture(u_tex1, v_uv).rgb;
+    vec3 c;
+    if (u_blend > 0.001 && u_blend < 0.999) {
+        c = mix(texture2D(u_tex0, v_uv).rgb, texture2D(u_tex1, v_uv).rgb, u_blend);
+    } else {
+        c = texture2D(u_tex1, v_uv).rgb;
+    }
     if (v_norm_y < u_dim_cutoff) {
         c *= u_top_dim;
     }
-    frag_color = vec4(c * u_alpha, u_alpha);
+    gl_FragColor = vec4(c * u_alpha, u_alpha);
 }
 "#;
 
 // SurfaceTexture supplies both the decoder crop and the buffer orientation.
-pub const VIDEO_VERT: &str = r#"#version 300 es
-layout(location = 0) in vec2 a_pos;
+pub const VIDEO_VERT: &str = r#"#version 100
+precision highp float;
+
+attribute vec2 a_pos;
 uniform mat4 u_transform;
 uniform float u_readback;
-out vec2 v_uv;
+varying vec2 v_uv;
+
 void main() {
     v_uv = (u_transform * vec4(a_pos.x, 1.0 - a_pos.y, 0.0, 1.0)).xy;
     float y = (1.0 - 2.0 * a_pos.y) * (1.0 - 2.0 * u_readback);
@@ -644,13 +680,14 @@ void main() {
 }
 "#;
 
-pub const VIDEO_FRAG: &str = r#"#version 300 es
-#extension GL_OES_EGL_image_external_essl3 : require
+pub const VIDEO_FRAG: &str = r#"#version 100
+#extension GL_OES_EGL_image_external : require
 precision mediump float;
-in vec2 v_uv;
+
+varying vec2 v_uv;
 uniform samplerExternalOES u_video;
-out vec4 frag_color;
+
 void main() {
-    frag_color = vec4(texture(u_video, v_uv).rgb, 1.0);
+    gl_FragColor = vec4(texture2D(u_video, v_uv).rgb, 1.0);
 }
 "#;

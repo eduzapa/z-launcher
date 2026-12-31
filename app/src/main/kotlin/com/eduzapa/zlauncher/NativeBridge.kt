@@ -84,7 +84,9 @@ object NativeBridge {
     external fun nativeGetFocusPan(handle: Long): Float
     external fun nativeIsVideoActive(handle: Long): Boolean
     external fun nativeExportState(handle: Long): Array<String>
-    external fun nativeSurfaceCreated(handle: Long)
+    external fun nativeSurfaceCreated(handle: Long): Boolean
+    external fun nativeIsLegacyGpu(handle: Long): Boolean
+    external fun nativeGetMaxTextureSize(handle: Long): Int
     external fun nativeSurfaceChanged(handle: Long, width: Int, height: Int)
     external fun nativeRenderFrame(handle: Long, nowNanos: Long)
     external fun nativeSetApps(

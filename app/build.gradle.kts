@@ -26,7 +26,7 @@ android {
 
     defaultConfig {
         applicationId = "com.eduzapa.zlauncher"
-        minSdk = 30
+        minSdk = 26
         targetSdk = 34
         versionCode = 6
         versionName = "0.3.3-alpha"
@@ -98,7 +98,7 @@ val buildRustLibs = tasks.register<Exec>("buildRustLibs") {
         "ndk",
         "-t", "armeabi-v7a",
         "-t", "arm64-v8a",
-        "--platform", "30",
+        "--platform", "26",
         "-o", layout.projectDirectory.dir("src/main/jniLibs").asFile.absolutePath,
         "build",
         "--release",

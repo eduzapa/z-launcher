@@ -239,9 +239,14 @@ class AppCatalog(
 
     fun isSystemDefaultLauncher(): Boolean = resolvedHomePackage() == context.packageName
 
-    private fun isHomeRoleHeld(): Boolean = runCatching {
-        context.getSystemService(RoleManager::class.java)?.isRoleHeld(RoleManager.ROLE_HOME) == true
-    }.getOrDefault(false)
+    private fun isHomeRoleHeld(): Boolean =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching {
+                context.getSystemService(RoleManager::class.java)?.isRoleHeld(RoleManager.ROLE_HOME) == true
+            }.getOrDefault(false)
+        } else {
+            false
+        }
 
     fun isAccessibilityOverrideEnabled(): Boolean = HomeAccessibilityService.isRunning(context)
 
@@ -255,7 +260,7 @@ class AppCatalog(
 
     @Suppress("DEPRECATION")
     fun openDefaultLauncherSettings(activity: Activity, requestCode: Int): Boolean {
-        if (!isSystemDefaultLauncher() && !isHomeRoleHeld()) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !isSystemDefaultLauncher() && !isHomeRoleHeld()) {
             val roleManager = context.getSystemService(RoleManager::class.java)
             if (roleManager != null && runCatching { roleManager.isRoleAvailable(RoleManager.ROLE_HOME) }.getOrDefault(false)) {
                 val intent = runCatching { roleManager.createRequestRoleIntent(RoleManager.ROLE_HOME) }.getOrNull()

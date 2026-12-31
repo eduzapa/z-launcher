@@ -994,14 +994,22 @@ impl Engine {
         [join(&s.dock), join(&s.grid), join(&s.hidden)]
     }
 
-    pub fn surface_created(&self) {
-        if let Ok(mut old) = self.renderer.lock() {
+    pub fn surface_created(&self) -> bool {
+        let ok = if let Ok(mut old) = self.renderer.lock() {
             *old = None;
             match unsafe { Renderer::new(CANVAS_W, CANVAS_H) } {
-                Ok(r) => *old = Some(r),
-                Err(e) => log::error!("Renderer init failed: {e}"),
+                Ok(r) => {
+                    *old = Some(r);
+                    true
+                }
+                Err(e) => {
+                    log::error!("Renderer init failed: {e}");
+                    false
+                }
             }
-        }
+        } else {
+            false
+        };
         if let Ok(mut s) = self.state.lock() {
             s.backdrop_filter.reset();
             // A new context cannot display a texture from the old decoder surface.
@@ -1012,6 +1020,23 @@ impl Engine {
         if let Ok(mut last) = self.last_frame_ns.lock() {
             *last = 0;
         }
+        ok
+    }
+
+    pub fn is_legacy_gpu(&self) -> bool {
+        self.renderer
+            .lock()
+            .ok()
+            .and_then(|r| r.as_ref().map(|ren| ren.gpu_profile.tier == crate::renderer::GpuTier::Legacy))
+            .unwrap_or(false)
+    }
+
+    pub fn max_texture_size(&self) -> i32 {
+        self.renderer
+            .lock()
+            .ok()
+            .and_then(|r| r.as_ref().map(|ren| ren.gpu_profile.max_texture_size as i32))
+            .unwrap_or(2048)
     }
 
     pub fn surface_changed(&self, width: u32, height: u32) {
@@ -1241,8 +1266,8 @@ impl Engine {
                 s.wallpaper_alpha.snap(0.0);
             }
         }
-        if let Some(sample) = unsafe { r.sample_video(now) } {
-            self.submit_backdrop_slice(sample, 160, 90);
+        if let Some((sample, w, h)) = unsafe { r.sample_video(now) } {
+            self.submit_backdrop_slice(sample, w, h);
         }
     }
 

@@ -238,10 +238,34 @@ pub extern "system" fn Java_com_eduzapa_zlauncher_NativeBridge_nativeSurfaceCrea
     _env: JNIEnv,
     _cls: JClass,
     handle: jlong,
-) {
-    if let Some(engine) = unsafe { engine_ref(handle) } {
-        engine.surface_created();
-    }
+) -> jboolean {
+    let ok = unsafe { engine_ref(handle) }
+        .map(|e| e.surface_created())
+        .unwrap_or(false);
+    if ok { JNI_TRUE } else { JNI_FALSE }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_eduzapa_zlauncher_NativeBridge_nativeIsLegacyGpu(
+    _env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+) -> jboolean {
+    let legacy = unsafe { engine_ref(handle) }
+        .map(|e| e.is_legacy_gpu())
+        .unwrap_or(false);
+    if legacy { JNI_TRUE } else { JNI_FALSE }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_eduzapa_zlauncher_NativeBridge_nativeGetMaxTextureSize(
+    _env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+) -> jint {
+    unsafe { engine_ref(handle) }
+        .map(|e| e.max_texture_size())
+        .unwrap_or(2048)
 }
 
 #[no_mangle]

@@ -32,10 +32,8 @@ pub const GL_TEXTURE0: GLenum = 0x84C0;
 pub const GL_TEXTURE1: GLenum = 0x84C1;
 pub const GL_UNSIGNED_BYTE: GLenum = 0x1401;
 pub const GL_FLOAT: GLenum = 0x1406;
-pub const GL_RED: GLenum = 0x1903;
-pub const GL_R8: GLenum = 0x8229;
+pub const GL_ALPHA: GLenum = 0x1906;
 pub const GL_RGBA: GLenum = 0x1908;
-pub const GL_RGBA8: GLenum = 0x8058;
 
 pub const GL_TEXTURE_MAG_FILTER: GLenum = 0x2800;
 pub const GL_TEXTURE_MIN_FILTER: GLenum = 0x2801;
@@ -61,17 +59,19 @@ pub const GL_FRAMEBUFFER_COMPLETE: GLenum = 0x8CD5;
 pub const GL_VENDOR: GLenum = 0x1F00;
 pub const GL_RENDERER: GLenum = 0x1F01;
 pub const GL_VERSION: GLenum = 0x1F02;
+pub const GL_EXTENSIONS: GLenum = 0x1F03;
+pub const GL_MAX_TEXTURE_SIZE: GLenum = 0x0D33;
 
-#[link(name = "GLESv3")]
+#[link(name = "GLESv2")]
 extern "C" {
     pub fn glUniformMatrix4fv(location: GLint, count: GLsizei, transpose: GLboolean, value: *const GLfloat);
     pub fn glReadPixels(x: GLint, y: GLint, w: GLsizei, h: GLsizei, format: GLenum, ty: GLenum, data: *mut c_void);
     pub fn glActiveTexture(texture: GLenum);
     pub fn glAttachShader(program: GLuint, shader: GLuint);
+    pub fn glBindAttribLocation(program: GLuint, index: GLuint, name: *const c_char);
     pub fn glBindBuffer(target: GLenum, buffer: GLuint);
     pub fn glBindFramebuffer(target: GLenum, framebuffer: GLuint);
     pub fn glBindTexture(target: GLenum, texture: GLuint);
-    pub fn glBindVertexArray(array: GLuint);
     pub fn glBlendFunc(sfactor: GLenum, dfactor: GLenum);
     pub fn glBufferData(target: GLenum, size: GLsizeiptr, data: *const c_void, usage: GLenum);
     pub fn glCheckFramebufferStatus(target: GLenum) -> GLenum;
@@ -85,8 +85,8 @@ extern "C" {
     pub fn glDeleteProgram(program: GLuint);
     pub fn glDeleteShader(shader: GLuint);
     pub fn glDeleteTextures(n: GLsizei, textures: *const GLuint);
-    pub fn glDeleteVertexArrays(n: GLsizei, arrays: *const GLuint);
     pub fn glDisable(cap: GLenum);
+    pub fn glDisableVertexAttribArray(index: GLuint);
     pub fn glDrawArrays(mode: GLenum, first: GLint, count: GLsizei);
     pub fn glEnable(cap: GLenum);
     pub fn glEnableVertexAttribArray(index: GLuint);
@@ -100,8 +100,8 @@ extern "C" {
     pub fn glGenBuffers(n: GLsizei, buffers: *mut GLuint);
     pub fn glGenFramebuffers(n: GLsizei, framebuffers: *mut GLuint);
     pub fn glGenTextures(n: GLsizei, textures: *mut GLuint);
-    pub fn glGenVertexArrays(n: GLsizei, arrays: *mut GLuint);
     pub fn glGetError() -> GLenum;
+    pub fn glGetIntegerv(pname: GLenum, data: *mut GLint);
     pub fn glGetProgramInfoLog(
         program: GLuint,
         buf_size: GLsizei,
@@ -176,6 +176,12 @@ pub unsafe fn gl_string(name: GLenum) -> String {
         .into_owned()
 }
 
+pub unsafe fn gl_integer(pname: GLenum) -> GLint {
+    let mut value: GLint = 0;
+    glGetIntegerv(pname, &mut value);
+    value
+}
+
 pub unsafe fn uniform_loc(program: GLuint, name: &str) -> GLint {
     let c = CString::new(name).expect("uniform name");
     glGetUniformLocation(program, c.as_ptr())
@@ -201,7 +207,12 @@ unsafe fn compile_shader(kind: GLenum, src: &str, label: &str) -> Result<GLuint,
     Ok(shader)
 }
 
-pub unsafe fn compile_program(vert_src: &str, frag_src: &str, label: &str) -> Result<GLuint, String> {
+pub unsafe fn compile_program(
+    vert_src: &str,
+    frag_src: &str,
+    attribs: &[(GLuint, &str)],
+    label: &str,
+) -> Result<GLuint, String> {
     let vs = compile_shader(GL_VERTEX_SHADER, vert_src, &format!("{label}.vert"))?;
     let fs = match compile_shader(GL_FRAGMENT_SHADER, frag_src, &format!("{label}.frag")) {
         Ok(id) => id,
@@ -213,6 +224,10 @@ pub unsafe fn compile_program(vert_src: &str, frag_src: &str, label: &str) -> Re
     let prog = glCreateProgram();
     glAttachShader(prog, vs);
     glAttachShader(prog, fs);
+    for &(index, name) in attribs {
+        let c_name = CString::new(name).map_err(|e| format!("{label} attrib {name}: {e}"))?;
+        glBindAttribLocation(prog, index, c_name.as_ptr());
+    }
     glLinkProgram(prog);
     glDeleteShader(vs);
     glDeleteShader(fs);
@@ -244,7 +259,7 @@ pub unsafe fn create_rgba_texture(width: u32, height: u32, pixels: Option<&[u8]>
     glTexImage2D(
         GL_TEXTURE_2D,
         0,
-        GL_RGBA8 as GLint,
+        GL_RGBA as GLint,
         width as GLsizei,
         height as GLsizei,
         0,
@@ -271,7 +286,7 @@ pub unsafe fn update_rgba_texture(id: GLuint, width: u32, height: u32, pixels: &
     );
 }
 
-pub unsafe fn create_r8_texture(width: u32, height: u32) -> GLuint {
+pub unsafe fn create_alpha_texture(width: u32, height: u32) -> GLuint {
     let mut id = 0;
     glGenTextures(1, &mut id);
     glBindTexture(GL_TEXTURE_2D, id);
@@ -280,16 +295,17 @@ pub unsafe fn create_r8_texture(width: u32, height: u32) -> GLuint {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    let zeros = vec![0u8; (width as usize).saturating_mul(height as usize)];
     glTexImage2D(
         GL_TEXTURE_2D,
         0,
-        GL_R8 as GLint,
+        GL_ALPHA as GLint,
         width as GLsizei,
         height as GLsizei,
         0,
-        GL_RED,
+        GL_ALPHA,
         GL_UNSIGNED_BYTE,
-        ptr::null(),
+        zeros.as_ptr() as *const c_void,
     );
     id
 }

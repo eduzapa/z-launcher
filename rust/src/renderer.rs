@@ -8,6 +8,63 @@ use crate::math::cover_uv_rect;
 use crate::shaders::*;
 use crate::text::{FontPack, FontWeight, TextAtlas};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuTier {
+    Standard,
+    Legacy,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuProfile {
+    pub tier: GpuTier,
+    pub blur_w: u32,
+    pub blur_h: u32,
+    pub light_blur_only: bool,
+    pub video_sample_interval_ns: u64,
+    pub max_texture_size: u32,
+}
+
+pub fn classify_gpu_profile(version: &str, renderer: &str, max_texture_size: u32) -> GpuProfile {
+    let ver_lower = version.to_ascii_lowercase();
+    let ren_lower = renderer.to_ascii_lowercase();
+    let is_es2_only = ver_lower.contains("opengl es 2.") && !ver_lower.contains("opengl es 3.");
+    let legacy_patterns = [
+        "mali-400",
+        "mali-450",
+        "mali-470",
+        "mali-300",
+        "powervr sgx",
+        "adreno (tm) 2",
+        "adreno (tm) 30",
+        "videocore iv",
+        "vivante",
+        "swiftshader",
+        "llvmpipe",
+        "emulator",
+    ];
+    let is_legacy_renderer = legacy_patterns.iter().any(|p| ren_lower.contains(p));
+    let safe_max_tex = max_texture_size.max(512);
+    if is_es2_only || is_legacy_renderer {
+        GpuProfile {
+            tier: GpuTier::Legacy,
+            blur_w: 128,
+            blur_h: 64,
+            light_blur_only: true,
+            video_sample_interval_ns: 1_200_000_000,
+            max_texture_size: safe_max_tex,
+        }
+    } else {
+        GpuProfile {
+            tier: GpuTier::Standard,
+            blur_w: 160,
+            blur_h: 90,
+            light_blur_only: false,
+            video_sample_interval_ns: 400_000_000,
+            max_texture_size: safe_max_tex,
+        }
+    }
+}
+
 pub struct GlTexture {
     pub id: GLuint,
     pub width: u32,
@@ -26,7 +83,9 @@ struct VideoLayer {
 }
 
 pub struct Renderer {
-    quad_vao: GLuint,
+    quad_vbo: GLuint,
+    pub gpu_profile: GpuProfile,
+    video_shader_failed: bool,
 
     sdf_prog: GLuint,
     sdf_loc: SdfLocs,
@@ -240,17 +299,15 @@ impl Renderer {
         let vendor = gl_string(GL_VENDOR);
         let renderer = gl_string(GL_RENDERER);
         let version = gl_string(GL_VERSION);
-        info!("GL initialized: vendor={vendor} renderer={renderer} version={version}");
+        let max_tex = gl_integer(GL_MAX_TEXTURE_SIZE).max(512) as u32;
+        let mut gpu_profile = classify_gpu_profile(&version, &renderer, max_tex);
 
         let quad_verts: [f32; 12] = [
             0.0, 0.0, 1.0, 0.0, 0.0, 1.0,
             0.0, 1.0, 1.0, 0.0, 1.0, 1.0,
         ];
-        let mut quad_vao = 0;
         let mut quad_vbo = 0;
-        glGenVertexArrays(1, &mut quad_vao);
         glGenBuffers(1, &mut quad_vbo);
-        glBindVertexArray(quad_vao);
         glBindBuffer(GL_ARRAY_BUFFER, quad_vbo);
         glBufferData(
             GL_ARRAY_BUFFER,
@@ -260,19 +317,21 @@ impl Renderer {
         );
         glEnableVertexAttribArray(0);
         glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 8, ptr::null());
-        glBindVertexArray(0);
+        glDisableVertexAttribArray(1);
 
-        let sdf_prog = compile_program(SDF_CARD_VERT, SDF_CARD_FRAG, "sdf")?;
-        let glass_prog = compile_program(GLASS_VERT, GLASS_FRAG, "glass")?;
-        let fast_tile_prog = compile_program(FAST_TILE_VERT, FAST_TILE_FRAG, "fast_tile")?;
-        let backdrop_prog = compile_program(BACKDROP_VERT, BACKDROP_FRAG, "backdrop")?;
-        let tex_prog = compile_program(TILE_TEX_VERT, TILE_TEX_FRAG, "tex")?;
-        let blur_down_prog = compile_program(FULLSCREEN_VERT, BLUR_DOWN_FRAG, "blur_down")?;
-        let blur_up_prog = compile_program(FULLSCREEN_VERT, BLUR_UP_FRAG, "blur_up")?;
-        let blur_mix_prog = compile_program(FULLSCREEN_VERT, BLUR_MIX_FRAG, "blur_mix")?;
-        let text_prog = compile_program(TEXT_VERT, TEXT_FRAG, "text")?;
-        let solid_prog = compile_program(SOLID_VERT, SOLID_FRAG, "solid")?;
-        let wallpaper_prog = compile_program(WALLPAPER_VERT, WALLPAPER_FRAG, "wallpaper")?;
+        let pos_only = &[(0, "a_pos")];
+        let pos_uv = &[(0, "a_pos"), (1, "a_uv")];
+        let sdf_prog = compile_program(SDF_CARD_VERT, SDF_CARD_FRAG, pos_only, "sdf")?;
+        let glass_prog = compile_program(GLASS_VERT, GLASS_FRAG, pos_only, "glass")?;
+        let fast_tile_prog = compile_program(FAST_TILE_VERT, FAST_TILE_FRAG, pos_only, "fast_tile")?;
+        let backdrop_prog = compile_program(BACKDROP_VERT, BACKDROP_FRAG, pos_only, "backdrop")?;
+        let tex_prog = compile_program(TILE_TEX_VERT, TILE_TEX_FRAG, pos_only, "tex")?;
+        let blur_down_prog = compile_program(FULLSCREEN_VERT, BLUR_DOWN_FRAG, pos_only, "blur_down")?;
+        let blur_up_prog = compile_program(FULLSCREEN_VERT, BLUR_UP_FRAG, pos_only, "blur_up")?;
+        let blur_mix_prog = compile_program(FULLSCREEN_VERT, BLUR_MIX_FRAG, pos_only, "blur_mix")?;
+        let text_prog = compile_program(TEXT_VERT, TEXT_FRAG, pos_uv, "text")?;
+        let solid_prog = compile_program(SOLID_VERT, SOLID_FRAG, pos_only, "solid")?;
+        let wallpaper_prog = compile_program(WALLPAPER_VERT, WALLPAPER_FRAG, pos_only, "wallpaper")?;
 
         let sdf_loc = SdfLocs {
             canvas: uniform_loc(sdf_prog, "u_canvas"),
@@ -392,20 +451,60 @@ impl Renderer {
             dim_cutoff: uniform_loc(wallpaper_prog, "u_dim_cutoff"),
         };
 
-        let blur_a = create_fbo_target(80, 45).ok();
-        let blur_b = create_fbo_target(40, 22).ok();
-        let blur_prev = create_fbo_target(160, 90).ok();
-        let blur_curr = create_fbo_target(160, 90).ok();
-        let blur_mixed = create_fbo_target(160, 90).ok();
-        let heavy_blur = create_fbo_target(160, 90).ok();
-        if blur_curr.is_none() || blur_prev.is_none() || blur_mixed.is_none() || blur_a.is_none() || blur_b.is_none() {
-            error!("Failed to create one or more Dual-Kawase blur FBOs");
+        let (blur_a, blur_b, blur_prev, blur_curr, blur_mixed, heavy_blur) =
+            if gpu_profile.light_blur_only {
+                let a = create_fbo_target(64, 32).ok();
+                let prev = create_fbo_target(128, 64).ok();
+                let curr = create_fbo_target(128, 64).ok();
+                let mixed = create_fbo_target(128, 64).ok();
+                if a.is_none() || prev.is_none() || curr.is_none() || mixed.is_none() {
+                    error!("Failed to create one or more Legacy POT blur FBOs");
+                }
+                (a, None, prev, curr, mixed, None)
+            } else {
+                let a = create_fbo_target(80, 45).ok();
+                let b = create_fbo_target(40, 22).ok();
+                let prev = create_fbo_target(160, 90).ok();
+                let curr = create_fbo_target(160, 90).ok();
+                let mixed = create_fbo_target(160, 90).ok();
+                let heavy = create_fbo_target(160, 90).ok();
+                if a.is_some() && b.is_some() && prev.is_some() && curr.is_some() && mixed.is_some() && heavy.is_some() {
+                    (a, b, prev, curr, mixed, heavy)
+                } else {
+                    for target in [a, b, prev, curr, mixed, heavy].into_iter().flatten() {
+                        delete_fbo_target(target);
+                    }
+                    info!("NPOT blur FBOs unavailable, falling back to POT 128x64 blur targets");
+                    gpu_profile.blur_w = 128;
+                    gpu_profile.blur_h = 64;
+                    let pa = create_fbo_target(64, 32).ok();
+                    let pb = create_fbo_target(32, 16).ok();
+                    let pprev = create_fbo_target(128, 64).ok();
+                    let pcurr = create_fbo_target(128, 64).ok();
+                    let pmixed = create_fbo_target(128, 64).ok();
+                    let pheavy = create_fbo_target(128, 64).ok();
+                    if pa.is_none() || pb.is_none() || pprev.is_none() || pcurr.is_none() || pmixed.is_none() || pheavy.is_none() {
+                        error!("Failed to create one or more POT fallback blur FBOs");
+                    }
+                    (pa, pb, pprev, pcurr, pmixed, pheavy)
+                }
+            };
+
+        let atlas_dim = max_tex.min(1024);
+        let atlas = TextAtlas::new(atlas_dim, atlas_dim);
+        info!(
+            "GL initialized: vendor={vendor} renderer={renderer} version={version} max_tex={max_tex} tier={:?} blur={}x{}",
+            gpu_profile.tier, gpu_profile.blur_w, gpu_profile.blur_h
+        );
+        let gl_err = glGetError();
+        if gl_err != GL_NO_ERROR {
+            error!("GL error after Renderer::new: 0x{gl_err:x}");
         }
 
-        let atlas = TextAtlas::new(1024, 1024);
-
         Ok(Self {
-            quad_vao,
+            quad_vbo,
+            gpu_profile,
+            video_shader_failed: false,
             sdf_prog,
             sdf_loc,
             glass_prog,
@@ -454,6 +553,13 @@ impl Renderer {
             scale: 2.0,
             aa_dp: 0.5,
         })
+    }
+
+    unsafe fn bind_quad_vertices(&self) {
+        glBindBuffer(GL_ARRAY_BUFFER, self.quad_vbo);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 8, ptr::null());
+        glDisableVertexAttribArray(1);
     }
 
     pub unsafe fn set_viewport(&mut self, width: u32, height: u32) {
@@ -560,7 +666,7 @@ impl Renderer {
                     (self.blur_prev, self.blur_curr, self.blur_mixed)
                 {
                     glDisable(GL_BLEND);
-                    glBindVertexArray(self.quad_vao);
+                    self.bind_quad_vertices();
                     // Neutral saturation (1.0) so swapping blur_prev <- blur_mixed never double-saturates.
                     self.run_blur_mix(prev, curr, mixed, self.blur_blend, 1.0);
                     std::mem::swap(&mut self.blur_prev, &mut self.blur_mixed);
@@ -573,24 +679,29 @@ impl Renderer {
             self.blur_blend = 1.0;
         }
 
-        let (Some(a), Some(b), Some(prev), Some(curr)) =
-            (self.blur_a, self.blur_b, self.blur_prev, self.blur_curr)
-        else {
+        let (Some(a), Some(prev), Some(curr)) = (self.blur_a, self.blur_prev, self.blur_curr) else {
             return;
         };
 
         glDisable(GL_BLEND);
-        glBindVertexArray(self.quad_vao);
+        self.bind_quad_vertices();
 
-        self.run_blur_pass(self.blur_down_prog, &self.blur_down_loc, src_tex, src_w, src_h, a, true, 1.8);
-        self.run_blur_pass(self.blur_down_prog, &self.blur_down_loc, a.tex, a.width, a.height, b, false, 2.2);
-        self.run_blur_pass(self.blur_up_prog, &self.blur_up_loc, b.tex, b.width, b.height, a, false, 2.6);
-        self.run_blur_pass(self.blur_up_prog, &self.blur_up_loc, a.tex, a.width, a.height, curr, false, 3.0);
-
-        self.heavy_blur_dirty = true;
-        self.blur_mix_dirty = true;
-        if compute_heavy {
-            self.update_heavy_blur_locked();
+        if let Some(b) = self.blur_b {
+            self.run_blur_pass(self.blur_down_prog, &self.blur_down_loc, src_tex, src_w, src_h, a, true, 1.8);
+            self.run_blur_pass(self.blur_down_prog, &self.blur_down_loc, a.tex, a.width, a.height, b, false, 2.2);
+            self.run_blur_pass(self.blur_up_prog, &self.blur_up_loc, b.tex, b.width, b.height, a, false, 2.6);
+            self.run_blur_pass(self.blur_up_prog, &self.blur_up_loc, a.tex, a.width, a.height, curr, false, 3.0);
+            self.heavy_blur_dirty = self.heavy_blur.is_some();
+            self.blur_mix_dirty = true;
+            if compute_heavy && self.heavy_blur.is_some() {
+                self.update_heavy_blur_locked();
+            }
+        } else {
+            // Legacy / Mali-4xx fast 2-pass Kawase blur (POT 64x32 -> 128x64, no heavy pass).
+            self.run_blur_pass(self.blur_down_prog, &self.blur_down_loc, src_tex, src_w, src_h, a, true, 2.4);
+            self.run_blur_pass(self.blur_up_prog, &self.blur_up_loc, a.tex, a.width, a.height, curr, false, 3.2);
+            self.heavy_blur_dirty = false;
+            self.blur_mix_dirty = true;
         }
 
         if !self.has_backdrop || instant {
@@ -613,7 +724,7 @@ impl Renderer {
             return;
         };
         glDisable(GL_BLEND);
-        glBindVertexArray(self.quad_vao);
+        self.bind_quad_vertices();
         self.run_blur_mix(prev, curr, mixed, self.blur_blend, 1.12);
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         glViewport(0, 0, self.surface_w as GLsizei, self.surface_h as GLsizei);
@@ -650,11 +761,11 @@ impl Renderer {
     }
 
     pub unsafe fn ensure_heavy_blur(&mut self) {
-        if !self.heavy_blur_dirty || !self.has_backdrop {
+        if !self.heavy_blur_dirty || !self.has_backdrop || self.heavy_blur.is_none() {
             return;
         }
         glDisable(GL_BLEND);
-        glBindVertexArray(self.quad_vao);
+        self.bind_quad_vertices();
         self.update_heavy_blur_locked();
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         glViewport(0, 0, self.surface_w as GLsizei, self.surface_h as GLsizei);
@@ -704,33 +815,49 @@ impl Renderer {
             glClearColor(0.0, 0.0, 0.0, 0.0);
             glClear(GL_COLOR_BUFFER_BIT);
         }
-        glBindVertexArray(self.quad_vao);
+        self.bind_quad_vertices();
     }
 
     pub unsafe fn set_video_texture(&mut self, texture: GLuint, transform: [f32; 16]) -> bool {
+        if self.video_shader_failed {
+            return false;
+        }
         if let Some(video) = self.video.as_mut() {
             video.texture = texture;
             video.transform = transform;
             return true;
         }
-        let program = match compile_program(VIDEO_VERT, VIDEO_FRAG, "aerial") {
+        let program = match compile_program(VIDEO_VERT, VIDEO_FRAG, &[(0, "a_pos")], "aerial") {
             Ok(id) => id,
             Err(e) => {
                 error!("Video shader unavailable: {e}");
+                self.video_shader_failed = true;
                 return false;
             }
         };
         glUseProgram(program);
         glUniform1i(uniform_loc(program, "u_video"), 0);
+        let sample = create_fbo_target(self.gpu_profile.blur_w, self.gpu_profile.blur_h)
+            .ok()
+            .or_else(|| {
+                if self.gpu_profile.blur_w != 128 || self.gpu_profile.blur_h != 64 {
+                    create_fbo_target(128, 64).ok()
+                } else {
+                    None
+                }
+            });
+        let pixels = sample
+            .map(|t| vec![0u8; (t.width * t.height * 4) as usize])
+            .unwrap_or_default();
         self.video = Some(VideoLayer {
             program,
             transform_loc: uniform_loc(program, "u_transform"),
             readback_loc: uniform_loc(program, "u_readback"),
             texture,
             transform,
-            sample: create_fbo_target(160, 90).ok(),
+            sample,
             last_sample: 0,
-            pixels: vec![0; 160 * 90 * 4],
+            pixels,
         });
         true
     }
@@ -738,7 +865,7 @@ impl Renderer {
     pub unsafe fn draw_video(&self, readback: bool) {
         let Some(video) = self.video.as_ref() else { return };
         glDisable(GL_BLEND);
-        glBindVertexArray(self.quad_vao);
+        self.bind_quad_vertices();
         glUseProgram(video.program);
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_EXTERNAL_OES, video.texture);
@@ -749,23 +876,38 @@ impl Renderer {
     }
 
     // Only read the small dock sample on new video frames, never the full screen.
-    pub unsafe fn sample_video(&mut self, now: u64) -> Option<&[u8]> {
+    pub unsafe fn sample_video(&mut self, now: u64) -> Option<(&[u8], u32, u32)> {
         let video = self.video.as_ref()?;
         let target = video.sample?;
-        if now.saturating_sub(video.last_sample) < 400_000_000 { return None; }
+        if now.saturating_sub(video.last_sample) < self.gpu_profile.video_sample_interval_ns {
+            return None;
+        }
         glBindFramebuffer(GL_FRAMEBUFFER, target.fbo);
-        glViewport(0, 0, 160, 90);
+        glViewport(0, 0, target.width as GLsizei, target.height as GLsizei);
         self.draw_video(true);
         let video = self.video.as_mut()?;
-        glReadPixels(0, 0, 160, 90, GL_RGBA, GL_UNSIGNED_BYTE, video.pixels.as_mut_ptr().cast());
+        glReadPixels(
+            0,
+            0,
+            target.width as GLsizei,
+            target.height as GLsizei,
+            GL_RGBA,
+            GL_UNSIGNED_BYTE,
+            video.pixels.as_mut_ptr().cast(),
+        );
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         glViewport(0, 0, self.surface_w as GLsizei, self.surface_h as GLsizei);
         video.last_sample = now;
-        Some(&video.pixels)
+        Some((&video.pixels, target.width, target.height))
     }
 
     pub unsafe fn draw_fast_backdrop(&self, tint: f32, alpha: f32, opaque: bool) {
-        self.draw_backdrop(self.heavy_blur.as_ref(), tint, alpha, opaque);
+        let target = self
+            .heavy_blur
+            .as_ref()
+            .or(self.blur_mixed.as_ref())
+            .or(self.blur_curr.as_ref());
+        self.draw_backdrop(target, tint, alpha, opaque);
     }
 
     unsafe fn draw_backdrop(&self, target: Option<&FboTarget>, tint: f32, alpha: f32, opaque: bool) {
@@ -887,7 +1029,10 @@ impl Renderer {
         glUniform1f(l.aa, self.aa_dp);
 
         let target_tex = if p.heavy {
-            self.heavy_blur.as_ref()
+            self.heavy_blur
+                .as_ref()
+                .or(self.blur_mixed.as_ref())
+                .or(self.blur_curr.as_ref())
         } else {
             self.blur_mixed.as_ref().or(self.blur_curr.as_ref())
         };
@@ -993,7 +1138,7 @@ impl Renderer {
         glBindTexture(GL_TEXTURE_2D, self.atlas.texture());
         glUniform1i(l.atlas, 0);
 
-        self.atlas.draw_text_batched(
+        if self.atlas.draw_text_batched(
             fonts,
             weight,
             size_dp,
@@ -1008,7 +1153,57 @@ impl Renderer {
             shadow_offset_y,
             l.offset,
             l.color,
-        );
-        glBindVertexArray(self.quad_vao);
+        ) {
+            self.bind_quad_vertices();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_mali_470_as_legacy() {
+        let p = classify_gpu_profile("OpenGL ES 2.0", "Mali-470 MP", 4096);
+        assert_eq!(p.tier, GpuTier::Legacy);
+        assert_eq!((p.blur_w, p.blur_h), (128, 64));
+        assert!(p.light_blur_only);
+        assert_eq!(p.video_sample_interval_ns, 1_200_000_000);
+        assert_eq!(p.max_texture_size, 4096);
+    }
+
+    #[test]
+    fn classifies_older_and_software_gpus_as_legacy() {
+        for (ver, ren) in [
+            ("OpenGL ES 2.0 build 1.0", "Mali-400 MP"),
+            ("OpenGL ES 2.0", "Mali-450 MP"),
+            ("OpenGL ES 2.0", "PowerVR SGX 544MP"),
+            ("OpenGL ES 3.0", "SwiftShader Device (Subzero)"),
+            ("OpenGL ES 2.0", "Unknown Vendor GPU"),
+            ("OpenGL ES 3.0", "Vivante GC2000"),
+            ("OpenGL ES 2.0", "Adreno (TM) 306"),
+        ] {
+            let p = classify_gpu_profile(ver, ren, 2048);
+            assert_eq!(p.tier, GpuTier::Legacy, "expected Legacy for {ver} / {ren}");
+            assert!(p.light_blur_only);
+            assert_eq!((p.blur_w, p.blur_h), (128, 64));
+        }
+    }
+
+    #[test]
+    fn classifies_modern_gpus_as_standard() {
+        for (ver, ren) in [
+            ("OpenGL ES 3.2 v1.r32p1-01eac0.b38a5e0d", "Mali-G52"),
+            ("OpenGL ES 3.2 V@0530.0", "Adreno (TM) 610"),
+            ("OpenGL ES 3.2 build 1.13@5776728", "PowerVR Rogue GE8300"),
+            ("OpenGL ES 3.2 NVIDIA 418.00", "NVIDIA Tegra"),
+        ] {
+            let p = classify_gpu_profile(ver, ren, 8192);
+            assert_eq!(p.tier, GpuTier::Standard, "expected Standard for {ver} / {ren}");
+            assert!(!p.light_blur_only);
+            assert_eq!((p.blur_w, p.blur_h), (160, 90));
+            assert_eq!(p.video_sample_interval_ns, 400_000_000);
+        }
     }
 }

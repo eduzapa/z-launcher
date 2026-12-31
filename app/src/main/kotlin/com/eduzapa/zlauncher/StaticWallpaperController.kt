@@ -54,10 +54,12 @@ class StaticWallpaperController(
     private var rotateJob: Job? = null
     private var decodeJob: Job? = null
 
-    fun setSurfaceSize(width: Int, height: Int) {
+    fun setSurfaceSize(width: Int, height: Int, maxW: Int = MAX_TARGET_W, maxH: Int = MAX_TARGET_H) {
         if (width <= 0 || height <= 0) return
-        val newW = width.coerceIn(MIN_TARGET_W, MAX_TARGET_W)
-        val newH = height.coerceIn(MIN_TARGET_H, MAX_TARGET_H)
+        val capW = maxW.coerceIn(MIN_TARGET_W, MAX_TARGET_W)
+        val capH = maxH.coerceIn(MIN_TARGET_H, MAX_TARGET_H)
+        val newW = width.coerceIn(MIN_TARGET_W, capW)
+        val newH = height.coerceIn(MIN_TARGET_H, capH)
         if (newW == targetW && newH == targetH) return
         targetW = newW
         targetH = newH

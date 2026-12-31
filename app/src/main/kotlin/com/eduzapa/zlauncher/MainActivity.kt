@@ -15,6 +15,7 @@ import android.os.Bundle
 import android.os.SystemClock
 import android.text.format.DateFormat
 import android.util.Log
+import android.view.Display
 import android.view.KeyEvent
 import android.view.Surface
 import android.view.ViewGroup
@@ -40,7 +41,14 @@ class MainActivity : Activity() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private var nativeHandle: Long = 0L
-    private lateinit var glSurfaceView: GLSurfaceView
+    private lateinit var rootView: FrameLayout
+    private var glSurfaceView: GLSurfaceView? = null
+    private var fallbackView: FallbackLauncherView? = null
+    private val fallbackActive = AtomicBoolean(false)
+    @Volatile private var legacyGpu: Boolean = false
+    @Volatile private var surfaceMaxTex: Int = 2048
+    private var lastClockTime: String = ""
+    private var lastClockDate: String = ""
     private lateinit var prefs: StatePrefs
     private lateinit var appCatalog: AppCatalog
     private lateinit var sounds: SoundEngine
@@ -95,7 +103,7 @@ class MainActivity : Activity() {
         NativeBridge.nativeSetPrefs(nativeHandle, glowMode, soundsEnabled, aerialIntervalMin)
         NativeBridge.nativeSetAerialInstalled(nativeHandle, aerialInstalled)
 
-        val root = FrameLayout(this)
+        rootView = FrameLayout(this)
         val matchParent = FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.MATCH_PARENT,
@@ -135,78 +143,21 @@ class MainActivity : Activity() {
         loadStaticAssetsIntoEngine()
         pushClockText()
 
-        glSurfaceView = GLSurfaceView(this).apply {
-            setEGLContextClientVersion(3)
-            setEGLConfigChooser(8, 8, 8, 8, 0, 0)
-            preserveEGLContextOnPause = true
-            holder.setFormat(PixelFormat.OPAQUE)
-            setRenderer(object : GLSurfaceView.Renderer {
-                private var created = false
-                private var decoder: SurfaceTexture? = null
-                private var frameAvailable = AtomicBoolean()
-                private val matrix = FloatArray(16)
-                private val textureId = IntArray(1)
-
-                private fun createDecoderSurface() {
-                    GLES20.glGenTextures(1, textureId, 0)
-                    val target = GLES11Ext.GL_TEXTURE_EXTERNAL_OES
-                    GLES20.glBindTexture(target, textureId[0])
-                    GLES20.glTexParameteri(target, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
-                    GLES20.glTexParameteri(target, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
-                    GLES20.glTexParameteri(target, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
-                    GLES20.glTexParameteri(target, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
-                    val next = SurfaceTexture(textureId[0])
-                    // A queued callback from an old EGL context must not latch an empty image.
-                    val ready = AtomicBoolean()
-                    frameAvailable = ready
-                    next.setOnFrameAvailableListener { ready.set(true) }
-                    decoder = next
-                    runOnUiThread {
-                        if (isDestroyed) next.release() else aerialController.setOutput(next)
-                    }
+        val glAvailable = GlCompat.canInitializeOpenGlEs2(this)
+        if (glAvailable) {
+            runCatching {
+                createGlSurfaceView().also { view ->
+                    glSurfaceView = view
+                    rootView.addView(view, matchParent)
                 }
-
-                override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
-                    decoder?.setOnFrameAvailableListener(null)
-                    decoder = null
-                    frameAvailable.set(false)
-                    NativeBridge.nativeSurfaceCreated(nativeHandle)
-                    // Startup already schedules the wallpaper. Only EGL loss invalidates it.
-                    val restoreWallpaper = created
-                    created = true
-                    reuploadCachedAssets(restoreWallpaper)
-                }
-
-                override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
-                    staticController.setSurfaceSize(width, height)
-                    NativeBridge.nativeSurfaceChanged(nativeHandle, width, height)
-                    runOnUiThread { applySurfaceFrameRate() }
-                }
-
-                override fun onDrawFrame(gl: GL10?) {
-                    val now = System.nanoTime()
-                    if (wallpaperSource == StatePrefs.WALLPAPER_AERIAL && aerialInstalled) {
-                        if (decoder == null) createDecoderSurface()
-                        if (frameAvailable.getAndSet(false)) {
-                            val current = checkNotNull(decoder)
-                            current.updateTexImage()
-                            current.getTransformMatrix(matrix)
-                            NativeBridge.nativeVideoFrame(nativeHandle, textureId[0], matrix, now)
-                        }
-                    } else if (decoder != null) {
-                        decoder?.setOnFrameAvailableListener(null)
-                        decoder = null
-                        frameAvailable.set(false)
-                        GLES20.glDeleteTextures(1, textureId, 0)
-                        runOnUiThread { aerialController.setOutput(null) }
-                    }
-                    NativeBridge.nativeRenderFrame(nativeHandle, now)
-                }
-            })
-            renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
+            }.onFailure {
+                Log.e(TAG, "Failed to initialize GLSurfaceView", it)
+                enterFallbackMode("GLSurfaceView init threw: ${it.message}")
+            }
+        } else {
+            enterFallbackMode("OpenGL ES 2.0/EGL pre-flight failed")
         }
-        root.addView(glSurfaceView, matchParent)
-        setContentView(root)
+        setContentView(rootView)
         pushDeviceStatus()
 
         registerPackageReceiver()
@@ -223,6 +174,126 @@ class MainActivity : Activity() {
         )
         NativeBridge.nativeSetAppVersion(nativeHandle, updateManager.currentVersionName)
         updateManager.start()
+    }
+
+    private fun createGlSurfaceView(): GLSurfaceView = GLSurfaceView(this).apply {
+        setEGLContextClientVersion(2)
+        setEGLConfigChooser(ResilientEglConfigChooser())
+        preserveEGLContextOnPause = true
+        holder.setFormat(PixelFormat.OPAQUE)
+        setRenderer(object : GLSurfaceView.Renderer {
+            private var created = false
+            private var decoder: SurfaceTexture? = null
+            private var frameAvailable = AtomicBoolean()
+            private val matrix = FloatArray(16)
+            private val textureId = IntArray(1)
+
+            private fun createDecoderSurface() {
+                GLES20.glGenTextures(1, textureId, 0)
+                val target = GLES11Ext.GL_TEXTURE_EXTERNAL_OES
+                GLES20.glBindTexture(target, textureId[0])
+                GLES20.glTexParameteri(target, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+                GLES20.glTexParameteri(target, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+                GLES20.glTexParameteri(target, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+                GLES20.glTexParameteri(target, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+                val next = SurfaceTexture(textureId[0])
+                // A queued callback from an old EGL context must not latch an empty image.
+                val ready = AtomicBoolean()
+                frameAvailable = ready
+                next.setOnFrameAvailableListener { ready.set(true) }
+                decoder = next
+                runOnUiThread {
+                    if (isDestroyed || fallbackActive.get()) next.release() else aerialController.setOutput(next)
+                }
+            }
+
+            override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
+                if (fallbackActive.get() || nativeHandle == 0L) return
+                decoder?.setOnFrameAvailableListener(null)
+                decoder = null
+                frameAvailable.set(false)
+                val ok = NativeBridge.nativeSurfaceCreated(nativeHandle)
+                if (!ok) {
+                    runOnUiThread { enterFallbackMode("nativeSurfaceCreated returned false") }
+                    return
+                }
+                legacyGpu = NativeBridge.nativeIsLegacyGpu(nativeHandle)
+                surfaceMaxTex = NativeBridge.nativeGetMaxTextureSize(nativeHandle).coerceAtLeast(512)
+                // Startup already schedules the wallpaper. Only EGL loss invalidates it.
+                val restoreWallpaper = created
+                created = true
+                reuploadCachedAssets(restoreWallpaper)
+            }
+
+            override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
+                if (fallbackActive.get() || nativeHandle == 0L) return
+                val capW = minOf(surfaceMaxTex, if (legacyGpu) 1920 else 3840)
+                val capH = minOf(surfaceMaxTex, if (legacyGpu) 1080 else 2160)
+                staticController.setSurfaceSize(width, height, capW, capH)
+                NativeBridge.nativeSurfaceChanged(nativeHandle, width, height)
+                runOnUiThread { applySurfaceFrameRate() }
+            }
+
+            override fun onDrawFrame(gl: GL10?) {
+                if (fallbackActive.get() || nativeHandle == 0L) return
+                val now = System.nanoTime()
+                if (wallpaperSource == StatePrefs.WALLPAPER_AERIAL && aerialInstalled) {
+                    if (decoder == null) createDecoderSurface()
+                    if (frameAvailable.getAndSet(false)) {
+                        val current = checkNotNull(decoder)
+                        current.updateTexImage()
+                        current.getTransformMatrix(matrix)
+                        NativeBridge.nativeVideoFrame(nativeHandle, textureId[0], matrix, now)
+                    }
+                } else if (decoder != null) {
+                    decoder?.setOnFrameAvailableListener(null)
+                    decoder = null
+                    frameAvailable.set(false)
+                    GLES20.glDeleteTextures(1, textureId, 0)
+                    runOnUiThread { aerialController.setOutput(null) }
+                }
+                NativeBridge.nativeRenderFrame(nativeHandle, now)
+            }
+        })
+        renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
+    }
+
+    private fun enterFallbackMode(reason: String) {
+        if (!fallbackActive.compareAndSet(false, true)) return
+        if (isDestroyed || isFinishing) return
+        Log.w(TAG, "Entering native fallback launcher mode: $reason")
+        glSurfaceView?.let { gl ->
+            runCatching { gl.onPause() }
+            rootView.removeView(gl)
+        }
+        glSurfaceView = null
+        aerialController.onStop()
+        val view = FallbackLauncherView(
+            context = this,
+            scope = scope,
+            onLaunchApp = { pkg -> appCatalog.launch(pkg) },
+            onAppInfo = { pkg -> appCatalog.openAppInfo(pkg) },
+            onDefaultLauncher = {
+                roleRequestStartMs = SystemClock.elapsedRealtime()
+                appCatalog.openDefaultLauncherSettings(this, REQ_ROLE_HOME)
+            },
+            onAccessibility = { appCatalog.openAccessibilitySettings() },
+            onSettings = { appCatalog.openAndroidSettings() },
+        )
+        fallbackView = view
+        rootView.addView(
+            view,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
+        if (lastClockTime.isNotEmpty() || lastClockDate.isNotEmpty()) {
+            view.updateClock(lastClockTime, lastClockDate)
+        }
+        if (latestApps.isNotEmpty()) {
+            view.updateApps(latestApps)
+        }
     }
 
     private fun initialWallpaperStatus(): String =
@@ -361,6 +432,10 @@ class MainActivity : Activity() {
             val split = withContext(Dispatchers.IO) { appCatalog.loadApps() }
             val allApps = split.dock + split.grid + split.hidden
             latestApps = allApps
+            if (fallbackActive.get()) {
+                fallbackView?.updateApps(split.dock + split.grid)
+                return@launch
+            }
             NativeBridge.nativeSetApps(
                 nativeHandle,
                 split.dock.map { it.packageName }.toTypedArray(),
@@ -374,8 +449,16 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun currentDisplayCompat(): Display? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            display
+        } else {
+            @Suppress("DEPRECATION")
+            windowManager?.defaultDisplay
+        }
+
     private fun applyMaxRefreshRate(): Int {
-        val curDisplay = display ?: return preferredRefreshHz.roundToInt().coerceAtLeast(30)
+        val curDisplay = currentDisplayCompat() ?: return preferredRefreshHz.roundToInt().coerceAtLeast(30)
         val activeMode = curDisplay.mode
         val modes = curDisplay.supportedModes
         val sameResModes = modes.filter {
@@ -411,7 +494,8 @@ class MainActivity : Activity() {
     }
 
     private fun applySurfaceFrameRate() {
-        val surface = if (::glSurfaceView.isInitialized) glSurfaceView.holder?.surface else null
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        val surface = glSurfaceView?.holder?.surface
         if (surface == null || !surface.isValid) return
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -459,12 +543,15 @@ class MainActivity : Activity() {
         val timeFmt = SimpleDateFormat(if (is24) "HH:mm" else "h:mm", locale)
         val amPmFmt = if (is24) null else SimpleDateFormat("a", locale)
         val dateFmt = SimpleDateFormat(DateFormat.getBestDateTimePattern(locale, "EEEEMMMMd"), locale)
-        NativeBridge.nativeSetClockText(
-            nativeHandle,
-            timeFmt.format(now),
-            amPmFmt?.format(now).orEmpty(),
-            dateFmt.format(now),
-        )
+        val timeText = timeFmt.format(now)
+        val amPmText = amPmFmt?.format(now).orEmpty()
+        val dateText = dateFmt.format(now)
+        lastClockTime = if (amPmText.isEmpty()) timeText else "$timeText $amPmText"
+        lastClockDate = dateText
+        fallbackView?.updateClock(lastClockTime, lastClockDate)
+        if (nativeHandle != 0L && !fallbackActive.get()) {
+            NativeBridge.nativeSetClockText(nativeHandle, timeText, amPmText, dateText)
+        }
     }
 
     private fun registerPackageReceiver() {
@@ -481,6 +568,7 @@ class MainActivity : Activity() {
     override fun onStart() {
         super.onStart()
         activityStarted = true
+        if (fallbackActive.get()) return
         refreshAerialInstalled(syncPlayback = false)
         if (wallpaperSource == StatePrefs.WALLPAPER_STATIC) {
             staticController.activate()
@@ -495,17 +583,21 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         activityResumed = true
-        glSurfaceView.onResume()
+        if (!fallbackActive.get()) {
+            glSurfaceView?.onResume()
+        }
         HomeAccessibilityService.markMainActivityShown(applicationContext)
         pushDeviceStatus()
-        refreshAerialInstalled(syncPlayback = true)
-        updateManager.onResume()
-        if (wallpaperSource == StatePrefs.WALLPAPER_STATIC) {
-            staticController.onResume()
-        } else if (aerialInstalled) {
-            aerialController.setGridCovering(!NativeBridge.nativeIsVideoActive(nativeHandle))
-            aerialController.onResume()
+        if (!fallbackActive.get()) {
+            refreshAerialInstalled(syncPlayback = true)
+            if (wallpaperSource == StatePrefs.WALLPAPER_STATIC) {
+                staticController.onResume()
+            } else if (aerialInstalled) {
+                aerialController.setGridCovering(!NativeBridge.nativeIsVideoActive(nativeHandle))
+                aerialController.onResume()
+            }
         }
+        updateManager.onResume()
         clockJob?.cancel()
         clockJob = scope.launch {
             while (isActive) {
@@ -522,7 +614,7 @@ class MainActivity : Activity() {
         clockJob = null
         staticController.onPause()
         aerialController.onPause()
-        glSurfaceView.onPause()
+        glSurfaceView?.onPause()
         super.onPause()
     }
 
@@ -535,6 +627,7 @@ class MainActivity : Activity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        if (fallbackActive.get() || nativeHandle == 0L) return
         NativeBridge.nativeOnHomePressed(nativeHandle)
         if (wallpaperSource == StatePrefs.WALLPAPER_AERIAL && aerialInstalled) {
             aerialController.setGridCovering(!NativeBridge.nativeIsVideoActive(nativeHandle))
@@ -542,6 +635,9 @@ class MainActivity : Activity() {
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (fallbackActive.get() || nativeHandle == 0L) {
+            return super.dispatchKeyEvent(event)
+        }
         val isLongPress = event.action == KeyEvent.ACTION_DOWN &&
             (event.isLongPress || (event.repeatCount >= 1 && (event.eventTime - event.downTime) >= 400L))
         val code = NativeBridge.nativeOnKeyEvent(
@@ -710,7 +806,9 @@ class MainActivity : Activity() {
             // Clearing the atlas recreates an equally sized texture on the next draw.
             if (level > TRIM_MEMORY_UI_HIDDEN) {
                 aerialController.discardVideoCache()
-                NativeBridge.nativeTrimMemory(nativeHandle)
+                if (!fallbackActive.get() && nativeHandle != 0L) {
+                    NativeBridge.nativeTrimMemory(nativeHandle)
+                }
             }
         }
     }
@@ -724,6 +822,10 @@ class MainActivity : Activity() {
             updateManager.onDestroy()
         }
         scope.cancel()
+        fallbackView?.release()
+        fallbackView = null
+        glSurfaceView?.onPause()
+        glSurfaceView = null
         if (::staticController.isInitialized) {
             staticController.onDestroy()
         }

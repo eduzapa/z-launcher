@@ -56,7 +56,6 @@ impl FontPack {
 
 pub struct TextAtlas {
     tex: GLuint,
-    vao: GLuint,
     vbo: GLuint,
     verts: Vec<f32>,
     atlas_w: u32,
@@ -69,21 +68,11 @@ pub struct TextAtlas {
 
 impl TextAtlas {
     pub unsafe fn new(atlas_w: u32, atlas_h: u32) -> Self {
-        let tex = create_r8_texture(atlas_w, atlas_h);
-        let mut vao = 0;
+        let tex = create_alpha_texture(atlas_w, atlas_h);
         let mut vbo = 0;
-        glGenVertexArrays(1, &mut vao);
         glGenBuffers(1, &mut vbo);
-        glBindVertexArray(vao);
-        glBindBuffer(GL_ARRAY_BUFFER, vbo);
-        glEnableVertexAttribArray(0);
-        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, std::ptr::null());
-        glEnableVertexAttribArray(1);
-        glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, 8 as *const c_void);
-        glBindVertexArray(0);
         Self {
             tex,
-            vao,
             vbo,
             verts: Vec::with_capacity(128 * 24),
             atlas_w,
@@ -106,7 +95,7 @@ impl TextAtlas {
         self.glyphs.clear();
         if self.tex != 0 {
             glDeleteTextures(1, &self.tex);
-            self.tex = create_r8_texture(self.atlas_w, self.atlas_h);
+            self.tex = create_alpha_texture(self.atlas_w, self.atlas_h);
         }
     }
 
@@ -171,7 +160,7 @@ impl TextAtlas {
             y as GLint,
             gw as GLsizei,
             gh as GLsizei,
-            GL_RED,
+            GL_ALPHA,
             GL_UNSIGNED_BYTE,
             bitmap.as_ptr() as *const c_void,
         );
@@ -329,7 +318,7 @@ impl TextAtlas {
         shadow_offset_y: f32,
         loc_offset: GLint,
         loc_color: GLint,
-    ) {
+    ) -> bool {
         let size_px = size_dp * scale;
         // Pass 1: ensure every glyph in the run is present in the current atlas before emitting UVs.
         for ch in text.chars() {
@@ -369,11 +358,10 @@ impl TextAtlas {
         }
 
         if self.verts.is_empty() {
-            return;
+            return false;
         }
 
         let vert_count = (self.verts.len() / 4) as GLsizei;
-        glBindVertexArray(self.vao);
         glBindBuffer(GL_ARRAY_BUFFER, self.vbo);
         glBufferData(
             GL_ARRAY_BUFFER,
@@ -381,6 +369,10 @@ impl TextAtlas {
             self.verts.as_ptr() as *const c_void,
             GL_STREAM_DRAW,
         );
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, std::ptr::null());
+        glEnableVertexAttribArray(1);
+        glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, 8 as *const c_void);
 
         if shadow_alpha > 0.005 {
             glUniform2f(loc_offset, 0.0, shadow_offset_y);
@@ -391,6 +383,7 @@ impl TextAtlas {
         glUniform2f(loc_offset, 0.0, 0.0);
         glUniform4f(loc_color, color[0], color[1], color[2], color[3]);
         glDrawArrays(GL_TRIANGLES, 0, vert_count);
+        true
     }
 
     pub unsafe fn prewarm(

@@ -1,21 +1,48 @@
 package com.eduzapa.zlauncher
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.os.SystemClock
+import android.os.UserManager
 import android.provider.Settings
 import android.util.Log
 import android.view.KeyEvent
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityManager
+import java.lang.ref.WeakReference
+import java.util.concurrent.atomic.AtomicBoolean
 
 class HomeAccessibilityService : AccessibilityService() {
     private var lastLaunchMs = 0L
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        connected.set(true)
+        activeInstance = WeakReference(this)
         Log.i(TAG, "HomeAccessibilityService connected")
+
+        val boot = currentBootCount(this)
+        if (isUserUnlocked(this) && pendingBootCount >= 0 && pendingBootCount == boot && shownBootCount != boot) {
+            pendingBootCount = -1
+            Log.i(TAG, "Service connected after BOOT_COMPLETED (boot=$boot) -> launching Z-Launcher")
+            launchZLauncher(bypassDebounce = true)
+        }
+    }
+
+    override fun onUnbind(intent: Intent?): Boolean {
+        connected.set(false)
+        if (activeInstance?.get() === this) activeInstance = null
+        Log.i(TAG, "HomeAccessibilityService unbound")
+        return super.onUnbind(intent)
+    }
+
+    override fun onDestroy() {
+        connected.set(false)
+        if (activeInstance?.get() === this) activeInstance = null
+        super.onDestroy()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -44,9 +71,13 @@ class HomeAccessibilityService : AccessibilityService() {
 
     override fun onInterrupt() = Unit
 
-    private fun launchZLauncher() {
+    private fun launchZLauncher(bypassDebounce: Boolean = false) {
+        if (!isUserUnlocked(this)) {
+            Log.i(TAG, "Skipping Z-Launcher launch while user is locked (Direct Boot)")
+            return
+        }
         val now = SystemClock.elapsedRealtime()
-        if (now - lastLaunchMs < DEBOUNCE_MS) return
+        if (!bypassDebounce && now - lastLaunchMs < DEBOUNCE_MS) return
         lastLaunchMs = now
         val intent = Intent(this, MainActivity::class.java).apply {
             action = Intent.ACTION_MAIN
@@ -69,6 +100,11 @@ class HomeAccessibilityService : AccessibilityService() {
         private const val TAG = "ZLauncher"
         private const val DEBOUNCE_MS = 350L
 
+        private val connected = AtomicBoolean(false)
+        @Volatile private var activeInstance: WeakReference<HomeAccessibilityService>? = null
+        @Volatile private var shownBootCount: Int = -1
+        @Volatile private var pendingBootCount: Int = -1
+
         internal const val SETUP_WRAITH_PACKAGE = "com.google.android.tungsten.setupwraith"
         internal val STOCK_HOME_PACKAGES = setOf(
             "com.google.android.apps.tv.launcherx",
@@ -90,11 +126,15 @@ class HomeAccessibilityService : AccessibilityService() {
             "Permission",
         )
 
-        fun isEnabled(context: Context): Boolean {
-            val enabled = runCatching {
-                Settings.Secure.getInt(context.contentResolver, Settings.Secure.ACCESSIBILITY_ENABLED, 0)
-            }.getOrDefault(0)
-            if (enabled != 1) return false
+        fun isUserUnlocked(context: Context): Boolean = runCatching {
+            context.getSystemService(UserManager::class.java)?.isUserUnlocked != false
+        }.getOrDefault(true)
+
+        fun currentBootCount(context: Context): Int = runCatching {
+            Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, -1)
+        }.getOrDefault(-1)
+
+        fun isEnabledInSettings(context: Context): Boolean {
             val flatServices = Settings.Secure.getString(
                 context.contentResolver,
                 Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
@@ -104,6 +144,49 @@ class HomeAccessibilityService : AccessibilityService() {
             val full = cn.flattenToString()
             val short = cn.flattenToShortString()
             return flatServices.split(':').any { it.equals(full, ignoreCase = true) || it.equals(short, ignoreCase = true) }
+        }
+
+        fun isRunning(context: Context): Boolean {
+            if (connected.get()) return true
+            return runCatching {
+                val am = context.getSystemService(AccessibilityManager::class.java) ?: return@runCatching false
+                val targetPkg = context.packageName
+                val targetCls = HomeAccessibilityService::class.java.name
+                am.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK).any { info ->
+                    val si = info.resolveInfo?.serviceInfo ?: return@any false
+                    si.packageName == targetPkg && si.name == targetCls
+                }
+            }.getOrDefault(false)
+        }
+
+        fun isEnabled(context: Context): Boolean = isRunning(context)
+
+        fun isBlockedBySystem(context: Context): Boolean =
+            isEnabledInSettings(context) && !isRunning(context)
+
+        fun markMainActivityShown(context: Context) {
+            shownBootCount = currentBootCount(context)
+            pendingBootCount = -1
+        }
+
+        fun onBootCompleted(context: Context) {
+            if (!isEnabledInSettings(context)) {
+                Log.i(TAG, "BOOT_COMPLETED: accessibility service not enabled, skipping launch")
+                return
+            }
+            val boot = currentBootCount(context)
+            if (boot >= 0 && shownBootCount == boot) {
+                Log.i(TAG, "BOOT_COMPLETED: Z-Launcher already shown during boot=$boot")
+                return
+            }
+            val service = activeInstance?.get()
+            if (service != null && connected.get()) {
+                Log.i(TAG, "BOOT_COMPLETED: service connected (boot=$boot) -> launching Z-Launcher")
+                service.launchZLauncher(bypassDebounce = true)
+            } else {
+                pendingBootCount = boot
+                Log.i(TAG, "BOOT_COMPLETED: accessibility service not yet bound (boot=$boot), waiting for connect")
+            }
         }
     }
 }

@@ -436,8 +436,8 @@ class MainActivity : Activity() {
         if (nativeHandle != 0L) {
             NativeBridge.nativeSetDeviceStatus(
                 nativeHandle,
-                appCatalog.defaultLauncherMode(),
-                appCatalog.usesAccessibilityFallback(),
+                appCatalog.isSystemDefaultLauncher(),
+                appCatalog.accessibilityStatus(),
                 hz,
             )
         }
@@ -496,6 +496,7 @@ class MainActivity : Activity() {
         super.onResume()
         activityResumed = true
         glSurfaceView.onResume()
+        HomeAccessibilityService.markMainActivityShown(applicationContext)
         pushDeviceStatus()
         refreshAerialInstalled(syncPlayback = true)
         updateManager.onResume()
@@ -598,10 +599,12 @@ class MainActivity : Activity() {
             NativeBridge.KEY_DEFAULT_LAUNCHER -> {
                 sounds.click(pan)
                 roleRequestStartMs = SystemClock.elapsedRealtime()
-                val launchedRoleDialog = appCatalog.openDefaultLauncherSettings(this, REQ_ROLE_HOME)
-                if (!launchedRoleDialog) {
-                    pushDeviceStatus()
-                }
+                appCatalog.openDefaultLauncherSettings(this, REQ_ROLE_HOME)
+                return true
+            }
+            NativeBridge.KEY_OPEN_ACCESSIBILITY -> {
+                sounds.click(pan)
+                appCatalog.openAccessibilitySettings()
                 return true
             }
             NativeBridge.KEY_INSTALL_UPDATE -> {
@@ -684,7 +687,8 @@ class MainActivity : Activity() {
         if (requestCode == REQ_ROLE_HOME) {
             val elapsedMs = SystemClock.elapsedRealtime() - roleRequestStartMs
             val isSystemDefault = appCatalog.isSystemDefaultLauncher()
-            if (DefaultLauncherPolicy.shouldFallbackToAccessibilityAfterRoleResult(
+            pushDeviceStatus()
+            if (DefaultLauncherPolicy.shouldFallbackAfterRoleResult(
                     resultOk = resultCode == RESULT_OK,
                     isSystemDefault = isSystemDefault,
                     elapsedMs = elapsedMs,
@@ -692,13 +696,9 @@ class MainActivity : Activity() {
             ) {
                 Log.i(
                     TAG,
-                    "ROLE_HOME did not grant default (resultCode=$resultCode, elapsedMs=${elapsedMs}ms), opening Accessibility settings",
+                    "ROLE_HOME did not grant default (resultCode=$resultCode, elapsedMs=${elapsedMs}ms), opening Home settings fallback",
                 )
-                appCatalog.markRoleHomeRejected()
-                pushDeviceStatus()
-                appCatalog.openAccessibilitySettings()
-            } else {
-                pushDeviceStatus()
+                appCatalog.openHomeSettingsFallback()
             }
         }
     }

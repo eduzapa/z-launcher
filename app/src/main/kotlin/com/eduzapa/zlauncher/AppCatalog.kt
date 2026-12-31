@@ -50,7 +50,6 @@ class AppCatalog(
     private val prefs: StatePrefs,
 ) {
     private val pm = context.packageManager
-    private var roleHomeRejected: Boolean = false
 
     // Compact 2 MB cache keeps dock icons instant on EGL recovery while minimizing Java heap.
     private val artCache = object : LruCache<String, EncodedTileArt>(2 * 1024) {
@@ -238,46 +237,25 @@ class AppCatalog(
         return false
     }
 
-    fun isSystemDefaultLauncher(): Boolean {
-        val roleHeld = runCatching {
-            context.getSystemService(RoleManager::class.java)?.isRoleHeld(RoleManager.ROLE_HOME) == true
-        }.getOrDefault(false)
-        return roleHeld || resolvedHomePackage() == context.packageName
+    fun isSystemDefaultLauncher(): Boolean = resolvedHomePackage() == context.packageName
+
+    private fun isHomeRoleHeld(): Boolean = runCatching {
+        context.getSystemService(RoleManager::class.java)?.isRoleHeld(RoleManager.ROLE_HOME) == true
+    }.getOrDefault(false)
+
+    fun isAccessibilityOverrideEnabled(): Boolean = HomeAccessibilityService.isRunning(context)
+
+    fun accessibilityStatus(): Int = when {
+        HomeAccessibilityService.isRunning(context) -> NativeBridge.ACCESSIBILITY_ACTIVE
+        HomeAccessibilityService.isBlockedBySystem(context) -> NativeBridge.ACCESSIBILITY_BLOCKED
+        else -> NativeBridge.ACCESSIBILITY_OFF
     }
 
-    fun isAccessibilityOverrideEnabled(): Boolean = HomeAccessibilityService.isEnabled(context)
-
-    fun defaultLauncherMode(): Int = DefaultLauncherPolicy.computeMode(
-        isSystemDefault = isSystemDefaultLauncher(),
-        isAccessibilityEnabled = isAccessibilityOverrideEnabled(),
-    )
-
-    fun isDefaultLauncher(): Boolean = defaultLauncherMode() != NativeBridge.DEFAULT_LAUNCHER_NONE
-
-    fun markRoleHomeRejected() {
-        roleHomeRejected = true
-    }
-
-    fun canRequestHomeRole(): Boolean {
-        if (roleHomeRejected) return false
-        val roleManager = context.getSystemService(RoleManager::class.java) ?: return false
-        val available = runCatching { roleManager.isRoleAvailable(RoleManager.ROLE_HOME) }.getOrDefault(false)
-        if (!available) return false
-        val intent = runCatching { roleManager.createRequestRoleIntent(RoleManager.ROLE_HOME) }.getOrNull()
-            ?: return false
-        val resolved = resolveActivityCompat(intent, PackageManager.MATCH_DEFAULT_ONLY) ?: return false
-        return !DefaultLauncherPolicy.isFrameworkStub(resolved.activityInfo?.packageName, resolved.activityInfo?.name)
-    }
-
-    fun usesAccessibilityFallback(): Boolean = !isSystemDefaultLauncher() && !canRequestHomeRole()
+    fun isDefaultLauncher(): Boolean = isSystemDefaultLauncher() || isAccessibilityOverrideEnabled()
 
     @Suppress("DEPRECATION")
     fun openDefaultLauncherSettings(activity: Activity, requestCode: Int): Boolean {
-        if (isSystemDefaultLauncher()) {
-            openHomeSettingsFallback()
-            return false
-        }
-        if (!roleHomeRejected) {
+        if (!isSystemDefaultLauncher() && !isHomeRoleHeld()) {
             val roleManager = context.getSystemService(RoleManager::class.java)
             if (roleManager != null && runCatching { roleManager.isRoleAvailable(RoleManager.ROLE_HOME) }.getOrDefault(false)) {
                 val intent = runCatching { roleManager.createRequestRoleIntent(RoleManager.ROLE_HOME) }.getOrNull()
@@ -299,9 +277,8 @@ class AppCatalog(
                     Log.i(TAG, "RoleManager.ROLE_HOME unavailable or resolved to stub (${resolved?.activityInfo?.packageName}/${resolved?.activityInfo?.name})")
                 }
             }
-            roleHomeRejected = true
         }
-        openAccessibilitySettings()
+        openHomeSettingsFallback()
         return false
     }
 

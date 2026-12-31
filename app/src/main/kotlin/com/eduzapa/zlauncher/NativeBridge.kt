@@ -29,6 +29,11 @@ object NativeBridge {
     const val KEY_PUSH = 20
     const val KEY_BUMP = 21
     const val KEY_ONBOARDING_COMPLETE = 22
+    const val KEY_OPEN_ACCESSIBILITY = 23
+
+    const val ACCESSIBILITY_OFF = 0
+    const val ACCESSIBILITY_ACTIVE = 1
+    const val ACCESSIBILITY_BLOCKED = 2
 
     const val UPDATE_NONE = 0
     const val UPDATE_AVAILABLE = 1
@@ -36,10 +41,6 @@ object NativeBridge {
     const val UPDATE_INSTALLING = 3
     const val UPDATE_NEED_PERMISSION = 4
     const val UPDATE_ERROR = 5
-
-    const val DEFAULT_LAUNCHER_NONE = DefaultLauncherPolicy.MODE_NONE
-    const val DEFAULT_LAUNCHER_SYSTEM = DefaultLauncherPolicy.MODE_SYSTEM
-    const val DEFAULT_LAUNCHER_ACCESSIBILITY = DefaultLauncherPolicy.MODE_ACCESSIBILITY
 
     external fun nativeCreate(): Long
     external fun nativeDestroy(handle: Long)
@@ -64,8 +65,8 @@ object NativeBridge {
     )
     external fun nativeSetDeviceStatus(
         handle: Long,
-        defaultLauncherMode: Int,
-        usesAccessibilityFallback: Boolean,
+        isSystemDefault: Boolean,
+        accessibilityState: Int,
         displayHz: Int,
     )
     external fun nativeSetAppVersion(

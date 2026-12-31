@@ -9,9 +9,6 @@ data class ActivityCandidate(
 )
 
 object DefaultLauncherPolicy {
-    const val MODE_NONE = 0
-    const val MODE_SYSTEM = 1
-    const val MODE_ACCESSIBILITY = 2
     const val ROLE_SILENT_DISMISS_MS = 400L
 
     private val EXCLUDED_ACCESSIBILITY_TOKENS = listOf(
@@ -41,18 +38,13 @@ object DefaultLauncherPolicy {
         ".accessibility.",
     )
 
-    fun computeMode(isSystemDefault: Boolean, isAccessibilityEnabled: Boolean): Int = when {
-        isSystemDefault -> MODE_SYSTEM
-        isAccessibilityEnabled -> MODE_ACCESSIBILITY
-        else -> MODE_NONE
-    }
-
     fun isFrameworkStub(packageName: String?, className: String?): Boolean {
         if (packageName.isNullOrBlank() || className.isNullOrBlank()) return true
         return packageName.contains("frameworkpackagestubs", ignoreCase = true) ||
             packageName.endsWith(".stubs", ignoreCase = true) ||
             className.contains("Stubs$", ignoreCase = true) ||
-            className.endsWith("SettingsStub", ignoreCase = true)
+            className.endsWith("SettingsStub", ignoreCase = true) ||
+            className.contains("EmptyStub", ignoreCase = true)
     }
 
     fun isLaunchableRealActivity(candidate: ActivityCandidate): Boolean =
@@ -97,7 +89,7 @@ object DefaultLauncherPolicy {
             )
             ?.first
 
-    fun shouldFallbackToAccessibilityAfterRoleResult(
+    fun shouldFallbackAfterRoleResult(
         resultOk: Boolean,
         isSystemDefault: Boolean,
         elapsedMs: Long,

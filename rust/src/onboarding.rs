@@ -1,9 +1,9 @@
 use crate::engine::{
-    CANVAS_H, CANVAS_W, DEFAULT_LAUNCHER_ACCESSIBILITY, DEFAULT_LAUNCHER_NONE,
-    DEFAULT_LAUNCHER_SYSTEM, KEYCODE_BACK, KEYCODE_DPAD_DOWN, KEYCODE_DPAD_LEFT,
-    KEYCODE_DPAD_RIGHT, KEYCODE_DPAD_UP, KEY_BACK, KEY_BUMP, KEY_CLICK, KEY_DEFAULT_LAUNCHER,
-    KEY_HANDLED, KEY_INSTALL_AERIAL_VIEWS, KEY_PUSH, KEY_SELECT_WALLPAPER_AERIAL,
-    KEY_SELECT_WALLPAPER_STATIC, KEY_TICK_SMALL, WALLPAPER_AERIAL, WALLPAPER_STATIC,
+    ACCESSIBILITY_ACTIVE, ACCESSIBILITY_BLOCKED, CANVAS_H, CANVAS_W, KEYCODE_BACK,
+    KEYCODE_DPAD_DOWN, KEYCODE_DPAD_LEFT, KEYCODE_DPAD_RIGHT, KEYCODE_DPAD_UP, KEY_BACK, KEY_BUMP,
+    KEY_CLICK, KEY_DEFAULT_LAUNCHER, KEY_HANDLED, KEY_INSTALL_AERIAL_VIEWS, KEY_OPEN_ACCESSIBILITY,
+    KEY_PUSH, KEY_SELECT_WALLPAPER_AERIAL, KEY_SELECT_WALLPAPER_STATIC, KEY_TICK_SMALL,
+    WALLPAPER_AERIAL, WALLPAPER_STATIC,
 };
 use crate::math::Spring;
 use crate::renderer::{GlassParams, Renderer, SdfCardParams};
@@ -31,8 +31,8 @@ pub(crate) enum OnboardingStep {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OnboardingFocus {
-    ConfigureDefault,
-    SkipDefault,
+    DefaultLauncherCard,
+    AccessibilityCard,
     ContinueFromDefault,
     SourceAerial,
     SourceStatic,
@@ -52,8 +52,8 @@ pub(crate) struct OnboardingState {
     pub focus: OnboardingFocus,
     pub open: Spring,
     pub step_anim: Spring,
-    pub s1_lit: [Spring; 2],
-    pub s1_dip: [Spring; 2],
+    pub s1_lit: [Spring; 3],
+    pub s1_dip: [Spring; 3],
     pub s2_lit: [Spring; 5],
     pub s2_dip: [Spring; 5],
 }
@@ -61,12 +61,12 @@ pub(crate) struct OnboardingState {
 pub(crate) struct OnboardingDrawData {
     pub open_raw: f32,
     pub step_t: f32,
-    pub s1_lits: [f32; 2],
-    pub s1_dips: [f32; 2],
+    pub s1_lits: [f32; 3],
+    pub s1_dips: [f32; 3],
     pub s2_lits: [f32; 5],
     pub s2_dips: [f32; 5],
-    pub default_launcher_mode: i32,
-    pub uses_accessibility_fallback: bool,
+    pub is_system_default: bool,
+    pub accessibility_state: i32,
     pub wallpaper_source: i32,
     pub aerial_installed: bool,
     pub static_pack_count: i32,
@@ -80,11 +80,21 @@ enum BadgeTone {
     Blue,
 }
 
+fn initial_s1_focus(is_system_default: bool, is_accessibility_enabled: bool) -> (OnboardingFocus, usize) {
+    if is_system_default && is_accessibility_enabled {
+        (OnboardingFocus::ContinueFromDefault, 2)
+    } else if !is_system_default {
+        (OnboardingFocus::DefaultLauncherCard, 0)
+    } else {
+        (OnboardingFocus::AccessibilityCard, 1)
+    }
+}
+
 impl OnboardingState {
     pub fn new() -> Self {
         Self {
             step: OnboardingStep::DefaultLauncher,
-            focus: OnboardingFocus::ConfigureDefault,
+            focus: OnboardingFocus::DefaultLauncherCard,
             open: Spring::new(0.0, 280.0, 26.5),
             step_anim: Spring::new(0.0, 340.0, 32.0),
             s1_lit: std::array::from_fn(|i| Spring::new(if i == 0 { 1.0 } else { 0.0 }, 360.0, 30.0)),
@@ -94,17 +104,14 @@ impl OnboardingState {
         }
     }
 
-    pub fn activate(&mut self, is_default_launcher: bool) {
+    pub fn activate(&mut self, is_system_default: bool, is_accessibility_enabled: bool) {
         self.step = OnboardingStep::DefaultLauncher;
-        self.focus = if is_default_launcher {
-            OnboardingFocus::ContinueFromDefault
-        } else {
-            OnboardingFocus::ConfigureDefault
-        };
+        let (focus, slot) = initial_s1_focus(is_system_default, is_accessibility_enabled);
+        self.focus = focus;
         self.open.snap(1.0);
         self.step_anim.snap(0.0);
-        for i in 0..2 {
-            self.s1_lit[i].snap(if i == 0 { 1.0 } else { 0.0 });
+        for i in 0..3 {
+            self.s1_lit[i].snap(if i == slot { 1.0 } else { 0.0 });
             self.s1_dip[i].snap(1.0);
         }
         for i in 0..5 {
@@ -131,20 +138,15 @@ impl OnboardingState {
         };
 
         let on_s1 = active && self.step == OnboardingStep::DefaultLauncher;
-        self.s1_lit[0].target = if on_s1
-            && matches!(
-                self.focus,
-                OnboardingFocus::ConfigureDefault | OnboardingFocus::ContinueFromDefault
-            ) {
-            1.0
-        } else {
-            0.0
+        let s1_slot = match self.focus {
+            OnboardingFocus::DefaultLauncherCard => Some(0),
+            OnboardingFocus::AccessibilityCard => Some(1),
+            OnboardingFocus::ContinueFromDefault => Some(2),
+            _ => None,
         };
-        self.s1_lit[1].target = if on_s1 && self.focus == OnboardingFocus::SkipDefault {
-            1.0
-        } else {
-            0.0
-        };
+        for i in 0..3 {
+            self.s1_lit[i].target = if on_s1 && s1_slot == Some(i) { 1.0 } else { 0.0 };
+        }
 
         let on_s2 = active && self.step == OnboardingStep::Wallpapers;
         let s2_slot = match self.focus {
@@ -163,7 +165,7 @@ impl OnboardingState {
     pub fn step_springs(&mut self, dt: f32) {
         self.open.step(dt);
         self.step_anim.step(dt);
-        for i in 0..2 {
+        for i in 0..3 {
             self.s1_lit[i].step(dt);
             self.s1_dip[i].step(dt);
         }
@@ -175,10 +177,9 @@ impl OnboardingState {
 
     pub fn on_press_down(&mut self) {
         match self.focus {
-            OnboardingFocus::ConfigureDefault | OnboardingFocus::ContinueFromDefault => {
-                self.s1_dip[0].target = 0.95;
-            }
-            OnboardingFocus::SkipDefault => self.s1_dip[1].target = 0.95,
+            OnboardingFocus::DefaultLauncherCard => self.s1_dip[0].target = 0.95,
+            OnboardingFocus::AccessibilityCard => self.s1_dip[1].target = 0.95,
+            OnboardingFocus::ContinueFromDefault => self.s1_dip[2].target = 0.95,
             OnboardingFocus::SourceAerial => self.s2_dip[0].target = 0.95,
             OnboardingFocus::SourceStatic => self.s2_dip[1].target = 0.95,
             OnboardingFocus::StepBack => self.s2_dip[2].target = 0.95,
@@ -188,7 +189,7 @@ impl OnboardingState {
     }
 
     pub fn release_dips(&mut self) {
-        for i in 0..2 {
+        for i in 0..3 {
             self.s1_dip[i].target = 1.0;
         }
         for i in 0..5 {
@@ -196,23 +197,21 @@ impl OnboardingState {
         }
     }
 
-    pub fn sync_device_status(&mut self, active: bool, is_default_launcher: bool) {
+    pub fn sync_device_status(
+        &mut self,
+        active: bool,
+        is_system_default: bool,
+        is_accessibility_enabled: bool,
+    ) {
         if !active || self.step != OnboardingStep::DefaultLauncher {
             return;
         }
-        if is_default_launcher
-            && matches!(
-                self.focus,
-                OnboardingFocus::ConfigureDefault | OnboardingFocus::SkipDefault
-            )
-        {
+        if is_system_default && is_accessibility_enabled {
             self.focus = OnboardingFocus::ContinueFromDefault;
-            self.s1_lit[0].snap(1.0);
-            self.s1_lit[1].snap(0.0);
-        } else if !is_default_launcher && self.focus == OnboardingFocus::ContinueFromDefault {
-            self.focus = OnboardingFocus::ConfigureDefault;
-            self.s1_lit[0].snap(1.0);
-            self.s1_lit[1].snap(0.0);
+        } else if is_system_default && self.focus == OnboardingFocus::DefaultLauncherCard {
+            self.focus = OnboardingFocus::AccessibilityCard;
+        } else if is_accessibility_enabled && self.focus == OnboardingFocus::AccessibilityCard {
+            self.focus = OnboardingFocus::ContinueFromDefault;
         }
     }
 
@@ -228,8 +227,8 @@ impl OnboardingState {
 
     pub fn focus_pan(&self) -> f32 {
         match self.focus {
-            OnboardingFocus::ConfigureDefault => -0.22,
-            OnboardingFocus::SkipDefault => 0.22,
+            OnboardingFocus::DefaultLauncherCard => -0.28,
+            OnboardingFocus::AccessibilityCard => 0.28,
             OnboardingFocus::ContinueFromDefault => 0.0,
             OnboardingFocus::SourceAerial => -0.28,
             OnboardingFocus::SourceStatic => 0.28,
@@ -254,15 +253,12 @@ impl OnboardingState {
         }
     }
 
-    pub fn enter_default_step(&mut self, is_default_launcher: bool) {
+    pub fn enter_default_step(&mut self, is_system_default: bool, is_accessibility_enabled: bool) {
         self.step = OnboardingStep::DefaultLauncher;
-        self.focus = if is_default_launcher {
-            OnboardingFocus::ContinueFromDefault
-        } else {
-            OnboardingFocus::ConfigureDefault
-        };
-        for i in 0..2 {
-            self.s1_lit[i].snap(if i == 0 { 1.0 } else { 0.0 });
+        let (focus, slot) = initial_s1_focus(is_system_default, is_accessibility_enabled);
+        self.focus = focus;
+        for i in 0..3 {
+            self.s1_lit[i].snap(if i == slot { 1.0 } else { 0.0 });
             self.s1_dip[i].snap(1.0);
         }
     }
@@ -271,7 +267,8 @@ impl OnboardingState {
         &mut self,
         key_code: i32,
         repeat_count: i32,
-        is_default_launcher: bool,
+        is_system_default: bool,
+        is_accessibility_enabled: bool,
         wallpaper_source: i32,
         aerial_installed: bool,
     ) -> i32 {
@@ -279,30 +276,49 @@ impl OnboardingState {
 
         match self.step {
             OnboardingStep::DefaultLauncher => match key_code {
-                KEYCODE_DPAD_LEFT => {
-                    if !is_default_launcher && self.focus == OnboardingFocus::SkipDefault {
-                        self.focus = OnboardingFocus::ConfigureDefault;
-                        KEY_TICK_SMALL
-                    } else {
-                        edge_code
-                    }
-                }
                 KEYCODE_DPAD_RIGHT => {
-                    if !is_default_launcher && self.focus == OnboardingFocus::ConfigureDefault {
-                        self.focus = OnboardingFocus::SkipDefault;
+                    if self.focus == OnboardingFocus::DefaultLauncherCard {
+                        self.focus = OnboardingFocus::AccessibilityCard;
                         KEY_TICK_SMALL
                     } else {
                         edge_code
                     }
                 }
-                KEYCODE_DPAD_UP | KEYCODE_DPAD_DOWN | KEYCODE_BACK => edge_code,
+                KEYCODE_DPAD_LEFT => {
+                    if self.focus == OnboardingFocus::AccessibilityCard {
+                        self.focus = OnboardingFocus::DefaultLauncherCard;
+                        KEY_TICK_SMALL
+                    } else {
+                        edge_code
+                    }
+                }
+                KEYCODE_DPAD_DOWN => match self.focus {
+                    OnboardingFocus::DefaultLauncherCard | OnboardingFocus::AccessibilityCard => {
+                        self.focus = OnboardingFocus::ContinueFromDefault;
+                        KEY_TICK_SMALL
+                    }
+                    _ => edge_code,
+                },
+                KEYCODE_DPAD_UP => {
+                    if self.focus == OnboardingFocus::ContinueFromDefault {
+                        self.focus = if is_system_default && !is_accessibility_enabled {
+                            OnboardingFocus::AccessibilityCard
+                        } else {
+                            OnboardingFocus::DefaultLauncherCard
+                        };
+                        KEY_TICK_SMALL
+                    } else {
+                        edge_code
+                    }
+                }
+                KEYCODE_BACK => edge_code,
                 _ => KEY_HANDLED,
             },
             OnboardingStep::Wallpapers => {
                 let show_install = wallpaper_source == WALLPAPER_AERIAL && !aerial_installed;
                 match key_code {
                     KEYCODE_BACK => {
-                        self.enter_default_step(is_default_launcher);
+                        self.enter_default_step(is_system_default, is_accessibility_enabled);
                         KEY_BACK
                     }
                     KEYCODE_DPAD_LEFT => match self.focus {
@@ -377,12 +393,18 @@ impl OnboardingState {
 
     pub fn handle_select(
         &mut self,
-        is_default_launcher: bool,
+        is_system_default: bool,
+        is_accessibility_enabled: bool,
         wallpaper_source: i32,
     ) -> OnboardingSelectResult {
         match self.focus {
-            OnboardingFocus::ConfigureDefault => OnboardingSelectResult::Action(KEY_DEFAULT_LAUNCHER),
-            OnboardingFocus::SkipDefault | OnboardingFocus::ContinueFromDefault => {
+            OnboardingFocus::DefaultLauncherCard => {
+                OnboardingSelectResult::Action(KEY_DEFAULT_LAUNCHER)
+            }
+            OnboardingFocus::AccessibilityCard => {
+                OnboardingSelectResult::Action(KEY_OPEN_ACCESSIBILITY)
+            }
+            OnboardingFocus::ContinueFromDefault => {
                 self.enter_wallpapers_step(wallpaper_source);
                 OnboardingSelectResult::Action(KEY_PUSH)
             }
@@ -401,7 +423,7 @@ impl OnboardingState {
                 },
             ),
             OnboardingFocus::StepBack => {
-                self.enter_default_step(is_default_launcher);
+                self.enter_default_step(is_system_default, is_accessibility_enabled);
                 OnboardingSelectResult::Action(KEY_BACK)
             }
             OnboardingFocus::InstallAerial => {
@@ -413,8 +435,8 @@ impl OnboardingState {
 
     pub fn draw_data(
         &self,
-        default_launcher_mode: i32,
-        uses_accessibility_fallback: bool,
+        is_system_default: bool,
+        accessibility_state: i32,
         wallpaper_source: i32,
         aerial_installed: bool,
         static_pack_count: i32,
@@ -427,8 +449,8 @@ impl OnboardingState {
             s1_dips: std::array::from_fn(|i| self.s1_dip[i].value),
             s2_lits: std::array::from_fn(|i| self.s2_lit[i].value),
             s2_dips: std::array::from_fn(|i| self.s2_dip[i].value),
-            default_launcher_mode,
-            uses_accessibility_fallback,
+            is_system_default,
+            accessibility_state,
             wallpaper_source,
             aerial_installed,
             static_pack_count,
@@ -559,20 +581,11 @@ pub(crate) unsafe fn draw_onboarding(
             1.0,
         );
 
-        let is_default_launcher = d.default_launcher_mode != DEFAULT_LAUNCHER_NONE;
-        let sub_text = match d.default_launcher_mode {
-            DEFAULT_LAUNCHER_SYSTEM => {
-                "Z-Launcher ya es tu pantalla de inicio del sistema. Pulsa Continuar para elegir los fondos de pantalla."
-            }
-            DEFAULT_LAUNCHER_ACCESSIBILITY => {
-                "Z-Launcher ya está activo vía Accesibilidad al pulsar Home. Pulsa Continuar para elegir los fondos."
-            }
-            _ if d.uses_accessibility_fallback => {
-                "Tu TV bloquea el selector de inicio. Activa accesibilidad para redirigir el botón Home sin leer tu pantalla."
-            }
-            _ => {
-                "Configura Z-Launcher como pantalla de inicio predeterminada para abrirlo al encender tu TV o pulsar Home."
-            }
+        let is_acc_active = d.accessibility_state == ACCESSIBILITY_ACTIVE;
+        let sub_text = if d.is_system_default && is_acc_active {
+            "Todo listo: Z-Launcher está configurado en el sistema y en Accesibilidad. Pulsa Continuar para elegir tus fondos."
+        } else {
+            "Establece Z-Launcher como inicio y activa Accesibilidad si el botón Home del mando sigue abriendo el menú del TV."
         };
         let sub_lines = r.atlas.wrap_lines(fonts, FontWeight::Medium, 13.5, r.scale, sub_text, ONB_INNER_W, 2);
         let sub_base_y = my + (76.0 + TextAtlas::ascent_dp(fonts, FontWeight::Medium, 13.5) * 0.85) * scale;
@@ -597,164 +610,96 @@ pub(crate) unsafe fn draw_onboarding(
             [1.0, 1.0, 1.0, 0.14 * s1_a],
         );
 
-        // Info card explaining the exact setup step.
-        let card_x = base_x;
-        let card_y = my + 142.0 * scale;
-        let card_w = ONB_INNER_W * scale;
-        let card_h = 166.0 * scale;
-        r.draw_sdf_card(&SdfCardParams {
-            rect: [card_x, card_y, card_w, card_h],
-            radius: 18.0 * scale,
-            margin: 1.0,
-            tilt: [0.0, 0.0],
-            top_color: [1.0, 1.0, 1.0, 0.10 * s1_a],
-            bot_color: [0.92, 0.94, 0.98, 0.06 * s1_a],
-            fill_alpha: 1.0,
-            sheen_alpha: 0.0,
-            rim_bright: 0.28,
-            rim_dim: 0.12,
-            rim_width: 0.8,
-            rim_alpha: 0.62 * s1_a,
-            shadow_alpha: 0.0,
-            shadow_blur: 0.0,
-            shadow_drop_y: 0.0,
-            glow_color: [1.0, 1.0, 1.0],
-            glow_alpha: 0.0,
-        });
-
-        let pad_in = 20.0;
-        let inner_w = ONB_INNER_W - pad_in * 2.0;
-        r.draw_text(
-            fonts,
-            FontWeight::SemiBold,
-            15.0,
-            scale,
-            "Launcher por defecto",
-            card_x + pad_in * scale,
-            card_y + (18.0 + TextAtlas::ascent_dp(fonts, FontWeight::SemiBold, 15.0) * 0.85) * scale,
-            -0.15,
-            [1.0, 1.0, 1.0, s1_a],
-            0.0,
-            0.0,
-        );
-
-        let (status_label, status_tone) = match d.default_launcher_mode {
-            DEFAULT_LAUNCHER_SYSTEM => ("✓ Sistema", BadgeTone::Green),
-            DEFAULT_LAUNCHER_ACCESSIBILITY => ("✓ Accesibilidad", BadgeTone::Green),
-            _ => ("Pendiente", BadgeTone::Amber),
+        let (def_badge, def_tone, def_body, def_footer) = if d.is_system_default {
+            (
+                "✓ Activo",
+                BadgeTone::Green,
+                "Z-Launcher ya figura como pantalla de inicio predeterminada en el sistema.",
+                "Configurado · OK para cambiar",
+            )
+        } else {
+            (
+                "Paso 1",
+                BadgeTone::Amber,
+                "Abre el selector nativo del sistema y elige Z-Launcher como pantalla de inicio.",
+                "Pulsa OK para abrir selector",
+            )
         };
-        draw_badge_right(
+        let (acc_badge, acc_tone, acc_body, acc_footer) = match d.accessibility_state {
+            ACCESSIBILITY_ACTIVE => (
+                "✓ Activo",
+                BadgeTone::Green,
+                "El servicio ligero de accesibilidad ya intercepta el botón Home del mando.",
+                "Activo · OK para ajustar",
+            ),
+            ACCESSIBILITY_BLOCKED => (
+                "Bloqueado inicio",
+                BadgeTone::Amber,
+                "El sistema bloqueó el servicio al reiniciar. Permite el inicio automático o reactívalo.",
+                "Pulsa OK para reactivar",
+            ),
+            _ => (
+                "Recomendado TV",
+                BadgeTone::Blue,
+                "Activa \"Z-Launcher (Botón Home)\" en Accesibilidad. Necesario en Google TV / TCL.",
+                "Pulsa OK para abrir ajustes",
+            ),
+        };
+
+        draw_source_card(
             r,
             fonts,
-            status_label,
-            status_tone,
-            0.0,
-            card_x + card_w - pad_in * scale,
-            card_y + 15.0 * scale,
+            "Launcher por defecto",
+            def_badge,
+            def_tone,
+            def_body,
+            def_footer,
+            d.is_system_default,
+            base_x,
+            my + SOURCE_CARD_Y * scale,
+            SOURCE_CARD_W,
+            SOURCE_CARD_H,
             scale,
+            d.s1_lits[0],
+            d.s1_dips[0],
+            s1_a,
+        );
+        draw_source_card(
+            r,
+            fonts,
+            "Accesibilidad (Home)",
+            acc_badge,
+            acc_tone,
+            acc_body,
+            acc_footer,
+            is_acc_active,
+            base_x + (SOURCE_CARD_W + CARD_GAP) * scale,
+            my + SOURCE_CARD_Y * scale,
+            SOURCE_CARD_W,
+            SOURCE_CARD_H,
+            scale,
+            d.s1_lits[1],
+            d.s1_dips[1],
             s1_a,
         );
 
-        r.draw_solid_rect(
-            [card_x + pad_in * scale, card_y + 52.0 * scale, inner_w * scale, 1.0],
-            [1.0, 1.0, 1.0, 0.10 * s1_a],
+        let any_ready = d.is_system_default || is_acc_active;
+        let bw = 280.0;
+        let bx = mx + ((ONB_W - bw) * 0.5 + dx) * scale;
+        draw_button(
+            r,
+            fonts,
+            if any_ready { "Continuar" } else { "Más tarde" },
+            bx,
+            my + ACTION_Y * scale,
+            bw,
+            ACTION_H,
+            scale,
+            d.s1_lits[2],
+            d.s1_dips[2],
+            s1_a,
+            any_ready,
         );
-
-        let steps: [&str; 3] = match d.default_launcher_mode {
-            DEFAULT_LAUNCHER_SYSTEM => [
-                "✓ El botón Home del mando ya abre Z-Launcher de forma nativa.",
-                "Puedes cambiar este ajuste cuando quieras en el Centro de Control.",
-                "Pulsa Continuar para revisar los fondos de pantalla.",
-            ],
-            DEFAULT_LAUNCHER_ACCESSIBILITY => [
-                "✓ El botón Home del mando ya abre Z-Launcher vía Accesibilidad.",
-                "Puedes cambiar este ajuste cuando quieras en el Centro de Control.",
-                "Pulsa Continuar para revisar los fondos de pantalla.",
-            ],
-            _ if d.uses_accessibility_fallback => [
-                "1. Pulsa Configurar ahora para abrir Ajustes de Accesibilidad.",
-                "2. Activa \"Z-Launcher (Botón Home)\" en Servicios instalados.",
-                "3. Vuelve con Atrás o pulsa Home: se detectará al instante.",
-            ],
-            _ => [
-                "1. Pulsa Configurar ahora para abrir el selector del sistema.",
-                "2. Elige Z-Launcher y pulsa Establecer como predeterminada.",
-                "3. Si tu TV no muestra el selector, se abrirá Accesibilidad.",
-            ],
-        };
-        let line_start_y = card_y + (68.0 + TextAtlas::ascent_dp(fonts, FontWeight::Medium, 12.5) * 0.85) * scale;
-        for (idx, raw) in steps.iter().enumerate() {
-            let text = r.atlas.ellipsize(fonts, FontWeight::Medium, 12.5, r.scale, raw, inner_w);
-            let line_alpha = if is_default_launcher && idx == 0 { 0.94 } else { 0.82 };
-            let line_c = if is_default_launcher && idx == 0 {
-                [0.62, 0.96, 0.74, line_alpha * s1_a]
-            } else {
-                [1.0, 1.0, 1.0, line_alpha * s1_a]
-            };
-            r.draw_text(
-                fonts,
-                FontWeight::Medium,
-                12.5,
-                scale,
-                &text,
-                card_x + pad_in * scale,
-                line_start_y + (idx as f32 * 24.0) * scale,
-                0.0,
-                line_c,
-                0.0,
-                0.0,
-            );
-        }
-
-        // Step 1 action buttons.
-        if is_default_launcher {
-            let bw = 260.0;
-            let bx = mx + ((ONB_W - bw) * 0.5 + dx) * scale;
-            draw_button(
-                r,
-                fonts,
-                "Continuar",
-                bx,
-                my + ACTION_Y * scale,
-                bw,
-                ACTION_H,
-                scale,
-                d.s1_lits[0],
-                d.s1_dips[0],
-                s1_a,
-                true,
-            );
-        } else {
-            let bw = 260.0;
-            draw_button(
-                r,
-                fonts,
-                "Configurar ahora",
-                base_x,
-                my + ACTION_Y * scale,
-                bw,
-                ACTION_H,
-                scale,
-                d.s1_lits[0],
-                d.s1_dips[0],
-                s1_a,
-                true,
-            );
-            draw_button(
-                r,
-                fonts,
-                "Más tarde",
-                base_x + (bw + CARD_GAP) * scale,
-                my + ACTION_Y * scale,
-                bw,
-                ACTION_H,
-                scale,
-                d.s1_lits[1],
-                d.s1_dips[1],
-                s1_a,
-                false,
-            );
-        }
     }
 
     // Step 2 layer: Wallpaper sources (optional).
@@ -846,6 +791,7 @@ pub(crate) unsafe fn draw_onboarding(
             aerial_badge.0,
             aerial_badge.1,
             aerial_body,
+            if aerial_selected { "Activa ahora" } else { "Pulsa OK para elegir" },
             aerial_selected,
             base_x,
             my + SOURCE_CARD_Y * scale,
@@ -863,6 +809,7 @@ pub(crate) unsafe fn draw_onboarding(
             static_badge_text,
             static_badge_tone,
             static_body,
+            if static_selected { "Activa ahora" } else { "Pulsa OK para elegir" },
             static_selected,
             base_x + (SOURCE_CARD_W + CARD_GAP) * scale,
             my + SOURCE_CARD_Y * scale,
@@ -994,58 +941,6 @@ fn badge_colors(tone: BadgeTone, lit: f32) -> ([f32; 4], [f32; 4]) {
 }
 
 #[allow(clippy::too_many_arguments)]
-unsafe fn draw_badge_right(
-    r: &mut Renderer,
-    fonts: &FontPack,
-    label: &str,
-    tone: BadgeTone,
-    lit: f32,
-    right_x: f32,
-    y: f32,
-    scale: f32,
-    alpha: f32,
-) {
-    let text_w = r.atlas.measure_width_dp(fonts, FontWeight::SemiBold, 11.0, r.scale, label, 0.0);
-    let pw = text_w + 18.0;
-    let ph = 20.0;
-    let (bg, ink) = badge_colors(tone, lit);
-    let bx = right_x - pw * scale;
-    r.draw_sdf_card(&SdfCardParams {
-        rect: [bx, y, pw * scale, ph * scale],
-        radius: 10.0 * scale,
-        margin: 1.0,
-        tilt: [0.0, 0.0],
-        top_color: [bg[0], bg[1], bg[2], bg[3] * alpha],
-        bot_color: [bg[0], bg[1], bg[2], bg[3] * alpha],
-        fill_alpha: 1.0,
-        sheen_alpha: 0.0,
-        rim_bright: 0.0,
-        rim_dim: 0.0,
-        rim_width: 0.0,
-        rim_alpha: 0.0,
-        shadow_alpha: 0.0,
-        shadow_blur: 0.0,
-        shadow_drop_y: 0.0,
-        glow_color: [1.0, 1.0, 1.0],
-        glow_alpha: 0.0,
-    });
-    let ty = y + (ph * 0.5 + TextAtlas::ascent_dp(fonts, FontWeight::SemiBold, 11.0) * 0.36) * scale;
-    r.draw_text(
-        fonts,
-        FontWeight::SemiBold,
-        11.0,
-        scale,
-        label,
-        bx + 9.0 * scale,
-        ty,
-        0.0,
-        [ink[0], ink[1], ink[2], ink[3] * alpha],
-        0.0,
-        0.0,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
 unsafe fn draw_source_card(
     r: &mut Renderer,
     fonts: &FontPack,
@@ -1053,6 +948,7 @@ unsafe fn draw_source_card(
     badge_text: &str,
     badge_tone: BadgeTone,
     body: &str,
+    footer_text: &str,
     selected: bool,
     base_x: f32,
     base_y: f32,
@@ -1221,7 +1117,6 @@ unsafe fn draw_source_card(
     }
 
     // Footer status label.
-    let footer_text = if selected { "Activa ahora" } else { "Pulsa OK para elegir" };
     let footer_c = if selected {
         [
             lerp(0.68, 0.04, lit),

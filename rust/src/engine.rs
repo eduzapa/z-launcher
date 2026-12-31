@@ -39,9 +39,9 @@ const HIDDEN_TOP: f32 = 74.0;
 const HIDDEN_ROW_PITCH: f32 = 114.0;
 
 const CC_X: f32 = 656.0;
-const CC_Y: f32 = 24.0;
+const CC_Y: f32 = 18.0;
 const CC_W: f32 = 280.0;
-const CC_H: f32 = 492.0;
+const CC_H: f32 = 504.0;
 const CC_RADIUS: f32 = 28.0;
 const CC_MAX_ITEMS: usize = 8;
 const CC_SUB_MAX_ITEMS: usize = 3;
@@ -97,16 +97,17 @@ pub const KEY_TICK_SMALL: i32 = 19;
 pub const KEY_PUSH: i32 = 20;
 pub const KEY_BUMP: i32 = 21;
 pub const KEY_ONBOARDING_COMPLETE: i32 = 22;
+pub const KEY_OPEN_ACCESSIBILITY: i32 = 23;
+
+pub const ACCESSIBILITY_OFF: i32 = 0;
+pub const ACCESSIBILITY_ACTIVE: i32 = 1;
+pub const ACCESSIBILITY_BLOCKED: i32 = 2;
 
 pub(crate) const WALLPAPER_AERIAL: i32 = 0;
 pub(crate) const WALLPAPER_STATIC: i32 = 1;
 
 pub const UPDATE_NONE: i32 = 0;
 pub const UPDATE_AVAILABLE: i32 = 1;
-
-pub const DEFAULT_LAUNCHER_NONE: i32 = 0;
-pub const DEFAULT_LAUNCHER_SYSTEM: i32 = 1;
-pub const DEFAULT_LAUNCHER_ACCESSIBILITY: i32 = 2;
 pub const UPDATE_DOWNLOADING: i32 = 2;
 pub const UPDATE_INSTALLING: i32 = 3;
 pub const UPDATE_NEED_PERMISSION: i32 = 4;
@@ -120,6 +121,7 @@ enum ControlCenterItem {
     Sounds,
     HiddenApps,
     DefaultLauncher,
+    AccessibilityHome,
     TvSettings,
 }
 
@@ -285,8 +287,8 @@ struct SharedState {
     wallpaper_source: i32,
     wallpaper_status: String,
     static_pack_count: i32,
-    default_launcher_mode: i32,
-    uses_accessibility_fallback: bool,
+    is_system_default: bool,
+    accessibility_state: i32,
     display_hz: i32,
     onboarding: OnboardingState,
     app_version: String,
@@ -366,8 +368,8 @@ impl SharedState {
             wallpaper_source: WALLPAPER_AERIAL,
             wallpaper_status: "Aerial Views".to_string(),
             static_pack_count: 1,
-            default_launcher_mode: DEFAULT_LAUNCHER_NONE,
-            uses_accessibility_fallback: false,
+            is_system_default: false,
+            accessibility_state: ACCESSIBILITY_OFF,
             display_hz: 60,
             onboarding: OnboardingState::new(),
             app_version: String::new(),
@@ -398,6 +400,7 @@ impl SharedState {
             ControlCenterItem::Sounds,
             ControlCenterItem::HiddenApps,
             ControlCenterItem::DefaultLauncher,
+            ControlCenterItem::AccessibilityHome,
             ControlCenterItem::TvSettings,
         ]);
         items
@@ -890,8 +893,9 @@ impl Engine {
         if let Ok(mut s) = self.state.lock() {
             if active {
                 s.mode = Mode::Onboarding;
-                let is_def = s.default_launcher_mode != DEFAULT_LAUNCHER_NONE;
-                s.onboarding.activate(is_def);
+                let is_sys = s.is_system_default;
+                let is_acc = s.accessibility_state == ACCESSIBILITY_ACTIVE;
+                s.onboarding.activate(is_sys, is_acc);
                 s.update_focus_targets();
             } else if s.mode == Mode::Onboarding {
                 s.mode = if s.dock.is_empty() && !s.grid.is_empty() {
@@ -907,17 +911,20 @@ impl Engine {
 
     pub fn set_device_status(
         &self,
-        default_launcher_mode: i32,
-        uses_accessibility_fallback: bool,
+        is_system_default: bool,
+        accessibility_state: i32,
         display_hz: i32,
     ) {
         if let Ok(mut s) = self.state.lock() {
-            s.default_launcher_mode = default_launcher_mode;
-            s.uses_accessibility_fallback = uses_accessibility_fallback;
+            s.is_system_default = is_system_default;
+            s.accessibility_state = accessibility_state;
             s.display_hz = display_hz.max(30);
             if s.mode == Mode::Onboarding {
-                let is_def = default_launcher_mode != DEFAULT_LAUNCHER_NONE;
-                s.onboarding.sync_device_status(true, is_def);
+                s.onboarding.sync_device_status(
+                    true,
+                    is_system_default,
+                    accessibility_state == ACCESSIBILITY_ACTIVE,
+                );
                 s.update_focus_targets();
             }
         }
@@ -1401,10 +1408,11 @@ impl Engine {
                 KEYCODE_BACK | KEYCODE_DPAD_LEFT | KEYCODE_DPAD_RIGHT | KEYCODE_DPAD_UP | KEYCODE_DPAD_DOWN
                     if s.mode == Mode::Onboarding =>
                 {
-                    let is_def = s.default_launcher_mode != DEFAULT_LAUNCHER_NONE;
+                    let is_sys = s.is_system_default;
+                    let is_acc = s.accessibility_state == ACCESSIBILITY_ACTIVE;
                     let wp_src = s.wallpaper_source;
                     let aerial_inst = s.aerial_installed;
-                    let code = s.onboarding.handle_dpad(key_code, repeat_count, is_def, wp_src, aerial_inst);
+                    let code = s.onboarding.handle_dpad(key_code, repeat_count, is_sys, is_acc, wp_src, aerial_inst);
                     s.update_focus_targets();
                     return code;
                 }
@@ -1929,9 +1937,10 @@ impl Engine {
             }
             return match s.mode {
                 Mode::Onboarding => {
-                    let is_def = s.default_launcher_mode != DEFAULT_LAUNCHER_NONE;
+                    let is_sys = s.is_system_default;
+                    let is_acc = s.accessibility_state == ACCESSIBILITY_ACTIVE;
                     let wp_src = s.wallpaper_source;
-                    match s.onboarding.handle_select(is_def, wp_src) {
+                    match s.onboarding.handle_select(is_sys, is_acc, wp_src) {
                         OnboardingSelectResult::Action(code) => {
                             s.update_focus_targets();
                             code
@@ -2020,7 +2029,7 @@ impl Engine {
                     }
                 },
                 Mode::ControlCenter if s.cc_page == ControlCenterPage::Wallpaper => {
-                    let drawer_y = if s.cc_items().len() > 6 { 18.0 } else { CC_Y };
+                    let drawer_y = if s.cc_items().len() > 7 { 12.0 } else { CC_Y };
                     match s.cc_sub_items().get(s.cc_sub_idx).copied() {
                         Some(WallpaperSubItem::Source) => {
                             let initial_idx = if s.wallpaper_source == WALLPAPER_STATIC { 1 } else { 0 };
@@ -2098,6 +2107,7 @@ impl Engine {
                         }
                     }
                     Some(ControlCenterItem::DefaultLauncher) => KEY_DEFAULT_LAUNCHER,
+                    Some(ControlCenterItem::AccessibilityHome) => KEY_OPEN_ACCESSIBILITY,
                     Some(ControlCenterItem::TvSettings) => KEY_OPEN_SETTINGS,
                     None => KEY_CLICK,
                 },
@@ -2276,12 +2286,12 @@ impl Engine {
             let wallpaper_status = s.wallpaper_status.clone();
             let static_pack_count = s.static_pack_count;
             let is_static = wallpaper_source == WALLPAPER_STATIC;
-            let default_launcher_mode = s.default_launcher_mode;
-            let uses_accessibility_fallback = s.uses_accessibility_fallback;
+            let is_system_default = s.is_system_default;
+            let accessibility_state = s.accessibility_state;
             let display_hz = s.display_hz;
             let onb_draw = s.onboarding.draw_data(
-                default_launcher_mode,
-                uses_accessibility_fallback,
+                is_system_default,
+                accessibility_state,
                 wallpaper_source,
                 aerial_installed,
                 static_pack_count,
@@ -2640,11 +2650,11 @@ impl Engine {
             // 7. Right-side tvOS 26/27 Liquid Glass Control Center drawer (Main page + Wallpaper subpage).
             let picker_dim = picker_raw.clamp(0.0, 1.0);
             if cc_open > 0.005 {
-                let has_update_item = cc_items.len() > 6;
+                let has_update_item = cc_items.len() > 7;
                 let (cc_y, cc_h, card_h, card_gap, base_offset) = if has_update_item {
-                    (18.0, 504.0, 44.0, 6.0, 92.0)
+                    (12.0, 516.0, 42.0, 5.0, 90.0)
                 } else {
-                    (CC_Y, CC_H, 48.0, 7.0, 96.0)
+                    (CC_Y, CC_H, 46.0, 6.0, 92.0)
                 };
                 let px = CC_X + (1.0 - cc_open) * 290.0;
                 let cc_alpha = cc_open;
@@ -2765,10 +2775,15 @@ impl Engine {
                             1 => "1 app oculta".to_string(),
                             n => format!("{n} apps ocultas"),
                         };
-                        let default_sub = match default_launcher_mode {
-                            DEFAULT_LAUNCHER_SYSTEM => "Activo (Sistema)",
-                            DEFAULT_LAUNCHER_ACCESSIBILITY => "Activo (Accesibilidad)",
-                            _ => "Establecer ahora",
+                        let default_sub = if is_system_default {
+                            "Activo en el sistema"
+                        } else {
+                            "Selector del sistema"
+                        };
+                        let accessibility_sub = match accessibility_state {
+                            ACCESSIBILITY_ACTIVE => "Botón Home activo",
+                            ACCESSIBILITY_BLOCKED => "Bloqueado al reiniciar",
+                            _ => "Activar botón Home",
                         };
                         let update_title = match update_state {
                             UPDATE_DOWNLOADING => format!("Descargando v{update_version}"),
@@ -2794,6 +2809,7 @@ impl Engine {
                                 ControlCenterItem::Sounds => ("Sonidos", sound_sub),
                                 ControlCenterItem::HiddenApps => ("Apps ocultas", hidden_sub.as_str()),
                                 ControlCenterItem::DefaultLauncher => ("Launcher por defecto", default_sub),
+                                ControlCenterItem::AccessibilityHome => ("Accesibilidad (Home)", accessibility_sub),
                                 ControlCenterItem::TvSettings => ("Ajustes del TV", "Configuración de Android"),
                             };
 
@@ -2889,15 +2905,16 @@ impl Engine {
                             let subtitle = r.atlas.ellipsize(fonts, FontWeight::Medium, 11.5, r.scale, raw_subtitle, max_text_w);
                             let tx = cx + 15.0 * scale;
                             let pad_top = if show_progress {
-                                5.5
+                                if has_update_item { 4.5 } else { 5.5 }
                             } else if has_update_item {
-                                7.5
+                                6.5
                             } else {
-                                9.5
+                                8.5
                             };
                             let title_y = cy + pad_top * scale + TextAtlas::ascent_dp(fonts, FontWeight::SemiBold, 14.5) * scale;
+                            let sub_y_off = if has_update_item { 14.0 } else { 14.5 };
                             r.draw_text(fonts, FontWeight::SemiBold, 14.5, scale, &title, tx, title_y, -0.1, title_c, 0.0, 0.0);
-                            r.draw_text(fonts, FontWeight::Medium, 11.5, scale, &subtitle, tx, title_y + 14.5 * scale, 0.0, sub_c, 0.0, 0.0);
+                            r.draw_text(fonts, FontWeight::Medium, 11.5, scale, &subtitle, tx, title_y + sub_y_off * scale, 0.0, sub_c, 0.0, 0.0);
 
                             if is_nav {
                                 let chev = "›";

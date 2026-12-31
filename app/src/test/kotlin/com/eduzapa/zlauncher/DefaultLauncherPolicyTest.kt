@@ -9,14 +9,6 @@ import org.junit.Test
 
 class DefaultLauncherPolicyTest {
     @Test
-    fun computeModeCoversAllCombinationsWithSystemPrecedence() {
-        assertEquals(DefaultLauncherPolicy.MODE_NONE, DefaultLauncherPolicy.computeMode(false, false))
-        assertEquals(DefaultLauncherPolicy.MODE_ACCESSIBILITY, DefaultLauncherPolicy.computeMode(false, true))
-        assertEquals(DefaultLauncherPolicy.MODE_SYSTEM, DefaultLauncherPolicy.computeMode(true, false))
-        assertEquals(DefaultLauncherPolicy.MODE_SYSTEM, DefaultLauncherPolicy.computeMode(true, true))
-    }
-
-    @Test
     fun isFrameworkStubDetectsStubPackagesAndClassesOnly() {
         assertTrue(
             DefaultLauncherPolicy.isFrameworkStub(
@@ -46,6 +38,12 @@ class DefaultLauncherPolicyTest {
             DefaultLauncherPolicy.isFrameworkStub(
                 "com.example.stubs",
                 "com.example.stubs.DummyActivity",
+            ),
+        )
+        assertTrue(
+            DefaultLauncherPolicy.isFrameworkStub(
+                "com.android.tv.settings",
+                "com.android.tv.settings.EmptyStubActivity",
             ),
         )
         assertTrue(DefaultLauncherPolicy.isFrameworkStub(null, "SomeActivity"))
@@ -96,37 +94,37 @@ class DefaultLauncherPolicyTest {
     }
 
     @Test
-    fun shouldFallbackToAccessibilityAfterRoleResultHandlesAllOutcomes() {
+    fun shouldFallbackAfterRoleResultHandlesAllOutcomes() {
         assertFalse(
-            DefaultLauncherPolicy.shouldFallbackToAccessibilityAfterRoleResult(
+            DefaultLauncherPolicy.shouldFallbackAfterRoleResult(
                 resultOk = true,
                 isSystemDefault = true,
                 elapsedMs = 100L,
             ),
         )
         assertFalse(
-            DefaultLauncherPolicy.shouldFallbackToAccessibilityAfterRoleResult(
+            DefaultLauncherPolicy.shouldFallbackAfterRoleResult(
                 resultOk = false,
                 isSystemDefault = true,
                 elapsedMs = 50L,
             ),
         )
         assertTrue(
-            DefaultLauncherPolicy.shouldFallbackToAccessibilityAfterRoleResult(
+            DefaultLauncherPolicy.shouldFallbackAfterRoleResult(
                 resultOk = false,
                 isSystemDefault = false,
                 elapsedMs = 120L,
             ),
         )
         assertFalse(
-            DefaultLauncherPolicy.shouldFallbackToAccessibilityAfterRoleResult(
+            DefaultLauncherPolicy.shouldFallbackAfterRoleResult(
                 resultOk = false,
                 isSystemDefault = false,
                 elapsedMs = 950L,
             ),
         )
         assertTrue(
-            DefaultLauncherPolicy.shouldFallbackToAccessibilityAfterRoleResult(
+            DefaultLauncherPolicy.shouldFallbackAfterRoleResult(
                 resultOk = true,
                 isSystemDefault = false,
                 elapsedMs = 1200L,

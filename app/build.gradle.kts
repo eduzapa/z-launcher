@@ -28,8 +28,8 @@ android {
         applicationId = "com.eduzapa.zlauncher"
         minSdk = 30
         targetSdk = 34
-        versionCode = 4
-        versionName = "0.3.1-alpha"
+        versionCode = 5
+        versionName = "0.3.2-alpha"
     }
 
     buildFeatures {

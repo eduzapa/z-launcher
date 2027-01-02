@@ -6,7 +6,9 @@ mod renderer;
 mod shaders;
 mod text;
 
-use jni::objects::{JByteArray, JFloatArray, JClass, JObjectArray, JString};
+use std::os::raw::c_void;
+
+use jni::objects::{JByteArray, JClass, JFloatArray, JObject, JObjectArray, JString};
 use jni::sys::{jboolean, jfloat, jint, jlong, jobjectArray, jstring, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 use log::{info, LevelFilter};
@@ -286,6 +288,63 @@ pub extern "system" fn Java_com_eduzapa_zlauncher_NativeBridge_nativeGetMaxTextu
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_eduzapa_zlauncher_NativeBridge_nativeSupportsHardwareBufferBackdrop(
+    _env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+) -> jboolean {
+    let ok = unsafe { engine_ref(handle) }
+        .map(|e| e.supports_hardware_buffer_backdrop())
+        .unwrap_or(false);
+    if ok { JNI_TRUE } else { JNI_FALSE }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_eduzapa_zlauncher_NativeBridge_nativeNeedsBackdropSample(
+    _env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+) -> jboolean {
+    let needed = unsafe { engine_ref(handle) }
+        .map(|e| e.needs_backdrop_sample())
+        .unwrap_or(false);
+    if needed { JNI_TRUE } else { JNI_FALSE }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_eduzapa_zlauncher_NativeBridge_nativeHardwareBufferBackdrop(
+    env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    buffer: JObject,
+    crop_left: jint,
+    crop_top: jint,
+    crop_right: jint,
+    crop_bottom: jint,
+    buf_w: jint,
+    buf_h: jint,
+    now_ns: jlong,
+    force_immediate: jboolean,
+) -> jboolean {
+    let Some(engine) = (unsafe { engine_ref(handle) }) else {
+        return JNI_FALSE;
+    };
+    let ok = engine.hardware_buffer_backdrop(
+        env.get_raw() as *mut c_void,
+        buffer.as_raw() as *mut c_void,
+        crop_left,
+        crop_top,
+        crop_right,
+        crop_bottom,
+        buf_w,
+        buf_h,
+        now_ns.max(0) as u64,
+        force_immediate == JNI_TRUE,
+    );
+    if ok { JNI_TRUE } else { JNI_FALSE }
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_eduzapa_zlauncher_NativeBridge_nativeSurfaceChanged(
     _env: JNIEnv,
     _cls: JClass,
@@ -304,10 +363,11 @@ pub extern "system" fn Java_com_eduzapa_zlauncher_NativeBridge_nativeRenderFrame
     _cls: JClass,
     handle: jlong,
     now_nanos: jlong,
-) {
-    if let Some(engine) = unsafe { engine_ref(handle) } {
-        engine.render_frame(now_nanos.max(0) as u64);
-    }
+) -> jboolean {
+    let keep_going = unsafe { engine_ref(handle) }
+        .map(|e| e.render_frame(now_nanos.max(0) as u64))
+        .unwrap_or(false);
+    if keep_going { JNI_TRUE } else { JNI_FALSE }
 }
 
 #[no_mangle]
@@ -401,6 +461,31 @@ pub extern "system" fn Java_com_eduzapa_zlauncher_NativeBridge_nativeSubmitStati
             height.max(1) as u32,
             crossfade == JNI_TRUE,
         );
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_eduzapa_zlauncher_NativeBridge_nativeSetVideoRenderMode(
+    _env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    mode: jint,
+    supported: jboolean,
+) {
+    if let Some(engine) = unsafe { engine_ref(handle) } {
+        engine.set_video_render_mode(mode, supported == JNI_TRUE);
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_eduzapa_zlauncher_NativeBridge_nativeSetExternalVideoRendering(
+    _env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    rendering: jboolean,
+) {
+    if let Some(engine) = unsafe { engine_ref(handle) } {
+        engine.set_external_video_rendering(rendering == JNI_TRUE);
     }
 }
 

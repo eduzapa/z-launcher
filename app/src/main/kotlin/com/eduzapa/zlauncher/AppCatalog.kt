@@ -237,6 +237,22 @@ class AppCatalog(
         return false
     }
 
+    fun openAerialViews(): Boolean {
+        val pkg = AerialVideoController.PACKAGE_NAME
+        val intent = pm.getLeanbackLaunchIntentForPackage(pkg)
+            ?: pm.getLaunchIntentForPackage(pkg)
+            ?: Intent(Intent.ACTION_MAIN).apply {
+                setClassName(pkg, "$pkg.ui.MainActivity")
+            }
+        return runCatching {
+            context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            Log.i(TAG, "Opened Aerial Views app")
+            true
+        }.onFailure {
+            Log.w(TAG, "Failed to open Aerial Views app", it)
+        }.getOrDefault(false)
+    }
+
     fun isSystemDefaultLauncher(): Boolean = resolvedHomePackage() == context.packageName
 
     private fun isHomeRoleHeld(): Boolean =
@@ -250,11 +266,11 @@ class AppCatalog(
 
     fun isAccessibilityOverrideEnabled(): Boolean = HomeAccessibilityService.isRunning(context)
 
-    fun accessibilityStatus(): Int = when {
-        HomeAccessibilityService.isRunning(context) -> NativeBridge.ACCESSIBILITY_ACTIVE
-        HomeAccessibilityService.isBlockedBySystem(context) -> NativeBridge.ACCESSIBILITY_BLOCKED
-        else -> NativeBridge.ACCESSIBILITY_OFF
-    }
+    fun accessibilityStatus(): Int = DefaultLauncherPolicy.resolveAccessibilityStatus(
+        isRunning = HomeAccessibilityService.isRunning(context),
+        isEnabledInSettings = HomeAccessibilityService.isEnabledInSettings(context),
+        isRestrictedBySystem = HomeAccessibilityService.isRestrictedBySystem(context),
+    )
 
     fun isDefaultLauncher(): Boolean = isSystemDefaultLauncher() || isAccessibilityOverrideEnabled()
 

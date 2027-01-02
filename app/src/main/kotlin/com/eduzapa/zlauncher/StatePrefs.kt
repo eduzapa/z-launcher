@@ -92,9 +92,18 @@ class StatePrefs(context: Context) {
         prefs.edit().putInt(KEY_SCREENSAVER_DELAY, clean).apply()
     }
 
+    fun loadVideoRenderMode(): Int =
+        VideoRenderModePolicy.normalizeMode(prefs.getInt(KEY_VIDEO_RENDER_MODE, VIDEO_MODE_STANDARD))
+
+    fun saveVideoRenderMode(mode: Int) {
+        prefs.edit().putInt(KEY_VIDEO_RENDER_MODE, VideoRenderModePolicy.normalizeMode(mode)).apply()
+    }
+
     companion object {
         const val WALLPAPER_AERIAL = 0
         const val WALLPAPER_STATIC = 1
+        const val VIDEO_MODE_STANDARD = 0
+        const val VIDEO_MODE_NATIVE_4K = 1
 
         private const val KEY_DOCK = "dock"
         private const val KEY_GRID_ORDER = "grid_order"
@@ -107,6 +116,7 @@ class StatePrefs(context: Context) {
         private const val KEY_STATIC_WALLPAPER_ID = "static_wallpaper_id"
         private const val KEY_ONBOARDING_COMPLETED = "onboarding_completed"
         private const val KEY_SCREENSAVER_DELAY = "screensaver_delay_sec"
+        private const val KEY_VIDEO_RENDER_MODE = "video_render_mode"
         private val VALID_INTERVALS = setOf(0, 5, 15, 30)
         private val VALID_SCREENSAVER_DELAYS = setOf(0, 15, 30, 60, 120)
     }

@@ -11,6 +11,7 @@ pub type GLint = c_int;
 pub type GLuint = c_uint;
 pub type GLsizei = c_int;
 pub type GLfloat = c_float;
+pub type GLintptr = isize;
 pub type GLsizeiptr = isize;
 
 pub const GL_FALSE: GLboolean = 0;
@@ -74,6 +75,7 @@ extern "C" {
     pub fn glBindTexture(target: GLenum, texture: GLuint);
     pub fn glBlendFunc(sfactor: GLenum, dfactor: GLenum);
     pub fn glBufferData(target: GLenum, size: GLsizeiptr, data: *const c_void, usage: GLenum);
+    pub fn glBufferSubData(target: GLenum, offset: GLintptr, size: GLsizeiptr, data: *const c_void);
     pub fn glCheckFramebufferStatus(target: GLenum) -> GLenum;
     pub fn glClear(mask: GLbitfield);
     pub fn glClearColor(red: GLfloat, green: GLfloat, blue: GLfloat, alpha: GLfloat);
@@ -337,4 +339,296 @@ pub unsafe fn create_fbo_target(width: u32, height: u32) -> Result<FboTarget, St
 pub unsafe fn delete_fbo_target(target: FboTarget) {
     glDeleteFramebuffers(1, &target.fbo);
     glDeleteTextures(1, &target.tex);
+}
+
+/// Column-major 4x4 UV transform matrix matching `VIDEO_VERT`:
+/// `v_uv = (u_transform * vec4(a_pos.x, 1.0 - a_pos.y, 0.0, 1.0)).xy`.
+/// Insets the crop rect by 0.5 texel when wider/taller than 2 px so `GL_LINEAR`
+/// does not bleed padding rows/columns (e.g. 2160..2176 or 3840..4096).
+pub fn hardware_buffer_crop_matrix(
+    crop_left: i32,
+    crop_top: i32,
+    crop_right: i32,
+    crop_bottom: i32,
+    buf_w: i32,
+    buf_h: i32,
+) -> [f32; 16] {
+    let bw_i = buf_w.max(1);
+    let bh_i = buf_h.max(1);
+    let (raw_l, raw_t, raw_r, raw_b) = if crop_right <= crop_left || crop_bottom <= crop_top {
+        (0, 0, bw_i, bh_i)
+    } else {
+        (
+            crop_left.clamp(0, bw_i),
+            crop_top.clamp(0, bh_i),
+            crop_right.clamp(0, bw_i),
+            crop_bottom.clamp(0, bh_i),
+        )
+    };
+    let (l_i, r_i) = if raw_r > raw_l { (raw_l, raw_r) } else { (0, bw_i) };
+    let (t_i, b_i) = if raw_b > raw_t { (raw_t, raw_b) } else { (0, bh_i) };
+
+    let mut l = l_i as f32;
+    let mut r = r_i as f32;
+    let mut t = t_i as f32;
+    let mut b = b_i as f32;
+    if r_i - l_i > 2 {
+        l += 0.5;
+        r -= 0.5;
+    }
+    if b_i - t_i > 2 {
+        t += 0.5;
+        b -= 0.5;
+    }
+
+    let bw = bw_i as f32;
+    let bh = bh_i as f32;
+    let sx = (r - l) / bw;
+    let sy = -(b - t) / bh;
+    let tx = l / bw;
+    let ty = b / bh;
+    [
+        sx, 0.0, 0.0, 0.0,
+        0.0, sy, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        tx, ty, 0.0, 1.0,
+    ]
+}
+
+#[cfg(target_os = "android")]
+mod android_ahb {
+    use super::*;
+    use std::ffi::CString;
+    use std::sync::OnceLock;
+
+    const EGL_NATIVE_BUFFER_ANDROID: c_uint = 0x3140;
+    const EGL_IMAGE_PRESERVED_KHR: c_int = 0x30D2;
+    const EGL_NONE: c_int = 0x3038;
+
+    #[link(name = "android")]
+    extern "C" {
+        fn AHardwareBuffer_fromHardwareBuffer(env: *mut c_void, hb: *mut c_void) -> *mut c_void;
+    }
+
+    #[link(name = "EGL")]
+    extern "C" {
+        fn eglGetCurrentDisplay() -> *mut c_void;
+        fn eglGetProcAddress(procname: *const c_char) -> *const c_void;
+        fn eglGetError() -> c_int;
+    }
+
+    type FnEglGetNativeClientBufferANDROID =
+        unsafe extern "C" fn(buffer: *const c_void) -> *mut c_void;
+    type FnEglCreateImageKHR = unsafe extern "C" fn(
+        dpy: *mut c_void,
+        ctx: *mut c_void,
+        target: c_uint,
+        buffer: *mut c_void,
+        attrib_list: *const c_int,
+    ) -> *mut c_void;
+    type FnEglDestroyImageKHR = unsafe extern "C" fn(dpy: *mut c_void, image: *mut c_void) -> c_uint;
+    type FnGlEGLImageTargetTexture2DOES = unsafe extern "C" fn(target: GLenum, image: *mut c_void);
+
+    struct EglImageProcs {
+        get_native_client_buffer: FnEglGetNativeClientBufferANDROID,
+        create_image: FnEglCreateImageKHR,
+        destroy_image: FnEglDestroyImageKHR,
+        image_target_tex: FnGlEGLImageTargetTexture2DOES,
+    }
+
+    static EGL_IMAGE_PROCS: OnceLock<Option<EglImageProcs>> = OnceLock::new();
+
+    unsafe fn load_proc(name: &str) -> Option<*const c_void> {
+        let c_name = CString::new(name).ok()?;
+        let ptr = eglGetProcAddress(c_name.as_ptr());
+        if ptr.is_null() {
+            None
+        } else {
+            Some(ptr)
+        }
+    }
+
+    fn procs() -> Option<&'static EglImageProcs> {
+        EGL_IMAGE_PROCS
+            .get_or_init(|| unsafe {
+                let p_buf = load_proc("eglGetNativeClientBufferANDROID")?;
+                let p_create = load_proc("eglCreateImageKHR")?;
+                let p_destroy = load_proc("eglDestroyImageKHR")?;
+                let p_target = load_proc("glEGLImageTargetTexture2DOES")?;
+                Some(EglImageProcs {
+                    get_native_client_buffer: std::mem::transmute(p_buf),
+                    create_image: std::mem::transmute(p_create),
+                    destroy_image: std::mem::transmute(p_destroy),
+                    image_target_tex: std::mem::transmute(p_target),
+                })
+            })
+            .as_ref()
+    }
+
+    pub unsafe fn hardware_buffer_egl_supported() -> bool {
+        !eglGetCurrentDisplay().is_null() && procs().is_some()
+    }
+
+    pub struct BoundHardwareBufferImage {
+        dpy: *mut c_void,
+        image: *mut c_void,
+        destroy_image: FnEglDestroyImageKHR,
+    }
+
+    impl BoundHardwareBufferImage {
+        pub unsafe fn bind(
+            env_ptr: *mut c_void,
+            hb_obj: *mut c_void,
+            oes_tex: GLuint,
+        ) -> Result<Self, String> {
+            if env_ptr.is_null() || hb_obj.is_null() {
+                return Err("null JNIEnv or HardwareBuffer".to_string());
+            }
+            if oes_tex == 0 {
+                return Err("invalid OES texture id 0".to_string());
+            }
+            let procs = procs().ok_or_else(|| "EGLImage extensions unavailable".to_string())?;
+            let dpy = eglGetCurrentDisplay();
+            if dpy.is_null() {
+                return Err("eglGetCurrentDisplay returned null".to_string());
+            }
+            let ahb = AHardwareBuffer_fromHardwareBuffer(env_ptr, hb_obj);
+            if ahb.is_null() {
+                return Err("AHardwareBuffer_fromHardwareBuffer returned null".to_string());
+            }
+            let client_buf = (procs.get_native_client_buffer)(ahb);
+            if client_buf.is_null() {
+                return Err("eglGetNativeClientBufferANDROID returned null".to_string());
+            }
+            let attribs: [c_int; 3] = [EGL_IMAGE_PRESERVED_KHR, 1, EGL_NONE];
+            let image = (procs.create_image)(
+                dpy,
+                ptr::null_mut(),
+                EGL_NATIVE_BUFFER_ANDROID,
+                client_buf,
+                attribs.as_ptr(),
+            );
+            if image.is_null() {
+                let err = eglGetError();
+                return Err(format!("eglCreateImageKHR failed: 0x{err:x}"));
+            }
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_EXTERNAL_OES, oes_tex);
+            (procs.image_target_tex)(GL_TEXTURE_EXTERNAL_OES, image);
+            let gl_err = glGetError();
+            if gl_err != GL_NO_ERROR {
+                glBindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
+                (procs.destroy_image)(dpy, image);
+                return Err(format!("glEGLImageTargetTexture2DOES failed: 0x{gl_err:x}"));
+            }
+            Ok(Self {
+                dpy,
+                image,
+                destroy_image: procs.destroy_image,
+            })
+        }
+    }
+
+    impl Drop for BoundHardwareBufferImage {
+        fn drop(&mut self) {
+            unsafe {
+                glActiveTexture(GL_TEXTURE0);
+                glBindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
+                (self.destroy_image)(self.dpy, self.image);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+pub use android_ahb::{hardware_buffer_egl_supported, BoundHardwareBufferImage};
+
+#[cfg(not(target_os = "android"))]
+pub unsafe fn hardware_buffer_egl_supported() -> bool {
+    false
+}
+
+#[cfg(not(target_os = "android"))]
+pub struct BoundHardwareBufferImage;
+
+#[cfg(not(target_os = "android"))]
+impl BoundHardwareBufferImage {
+    pub unsafe fn bind(
+        _env_ptr: *mut c_void,
+        _hb_obj: *mut c_void,
+        _oes_tex: GLuint,
+    ) -> Result<Self, String> {
+        Err("AHardwareBuffer EGL import is only supported on Android".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn apply_video_vert(m: &[f32; 16], ax: f32, ay: f32) -> (f32, f32) {
+        let vx = ax;
+        let vy = 1.0 - ay;
+        let u = m[0] * vx + m[4] * vy + m[12];
+        let v = m[1] * vx + m[5] * vy + m[13];
+        (u, v)
+    }
+
+    fn assert_close(a: f32, b: f32) {
+        assert!((a - b).abs() < 1e-5, "expected {b}, got {a}");
+    }
+
+    #[test]
+    fn crop_matrix_handles_4k_padded_3840x2176() {
+        let m = hardware_buffer_crop_matrix(0, 0, 3840, 2160, 3840, 2176);
+        let (u_tl, v_tl) = apply_video_vert(&m, 0.0, 0.0);
+        let (u_br, v_br) = apply_video_vert(&m, 1.0, 1.0);
+        // a_pos.y = 0 (top of screen) -> y_in = 1.0 -> sy + ty = t / bh = 0.5 / 2176.
+        // a_pos.y = 1 (bottom of screen) -> y_in = 0.0 -> ty = b / bh = 2159.5 / 2176.
+        assert_close(u_tl, 0.5 / 3840.0);
+        assert_close(v_tl, 0.5 / 2176.0);
+        assert_close(u_br, 3839.5 / 3840.0);
+        assert_close(v_br, 2159.5 / 2176.0);
+    }
+
+    #[test]
+    fn crop_matrix_handles_4k_padded_4096x2304() {
+        let m = hardware_buffer_crop_matrix(0, 0, 3840, 2160, 4096, 2304);
+        let (u_tl, v_tl) = apply_video_vert(&m, 0.0, 0.0);
+        let (u_br, v_br) = apply_video_vert(&m, 1.0, 1.0);
+        assert_close(u_tl, 0.5 / 4096.0);
+        assert_close(v_tl, 0.5 / 2304.0);
+        assert_close(u_br, 3839.5 / 4096.0);
+        assert_close(v_br, 2159.5 / 2304.0);
+    }
+
+    #[test]
+    fn crop_matrix_handles_nonzero_origin_and_clamping() {
+        let m = hardware_buffer_crop_matrix(10, 20, 4000, 1000, 1920, 1080);
+        let (u_tl, v_tl) = apply_video_vert(&m, 0.0, 0.0);
+        let (u_br, v_br) = apply_video_vert(&m, 1.0, 1.0);
+        assert_close(u_tl, 10.5 / 1920.0);
+        assert_close(v_tl, 20.5 / 1080.0);
+        assert_close(u_br, 1919.5 / 1920.0);
+        assert_close(v_br, 999.5 / 1080.0);
+    }
+
+    #[test]
+    fn crop_matrix_falls_back_on_empty_or_invalid_crop_and_tiny_buffer() {
+        let m_empty = hardware_buffer_crop_matrix(100, 100, 100, 50, 3840, 2160);
+        let (u_tl, v_tl) = apply_video_vert(&m_empty, 0.0, 0.0);
+        let (u_br, v_br) = apply_video_vert(&m_empty, 1.0, 1.0);
+        assert_close(u_tl, 0.5 / 3840.0);
+        assert_close(v_tl, 0.5 / 2160.0);
+        assert_close(u_br, 3839.5 / 3840.0);
+        assert_close(v_br, 2159.5 / 2160.0);
+
+        let m_tiny = hardware_buffer_crop_matrix(0, 0, 2, 2, 2, 2);
+        let (tu_tl, tv_tl) = apply_video_vert(&m_tiny, 0.0, 0.0);
+        let (tu_br, tv_br) = apply_video_vert(&m_tiny, 1.0, 1.0);
+        assert_close(tu_tl, 0.0);
+        assert_close(tv_tl, 0.0);
+        assert_close(tu_br, 1.0);
+        assert_close(tv_br, 1.0);
+    }
 }

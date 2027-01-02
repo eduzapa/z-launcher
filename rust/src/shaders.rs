@@ -81,7 +81,7 @@ void main() {
 
     vec4 acc = vec4(0.0);
 
-    // Exterior shadow: symmetric diffuse falloff, skipped entirely for interior pixels.
+    // Exterior shadow: exact 2nd SDF for smooth focus/unfocus transitions.
     if (dist > -u_aa && u_shadow_alpha > 0.001 && u_shadow_blur > 0.1) {
         HP float sdist = rounded_box_sdf(p - vec2(0.0, u_shadow_drop_y), half_ext, r);
         float sh = 1.0 - smoothstep(-u_shadow_blur * 0.70, u_shadow_blur, sdist);
@@ -204,58 +204,63 @@ void main() {
 
     vec4 acc = vec4(0.0);
 
-    // Exterior floating shadow: skipped for interior pixels.
+    // Exterior floating shadow: single-SDF shifted approximation (zero 2nd highp SDF).
     if (dist > -u_aa && u_shadow_alpha > 0.001 && u_shadow_blur > 0.1) {
-        HP float sdist = rounded_box_sdf(p - vec2(0.0, u_shadow_drop_y), half_ext, r);
+        float ny = clamp(v_uv.y * 2.0 - 1.0, -1.0, 1.0);
+        float sdist = float(dist) - ny * (u_shadow_drop_y * 0.55);
         float sh = 1.0 - smoothstep(-u_shadow_blur * 0.15, u_shadow_blur, sdist);
         float outside = smoothstep(-u_aa, u_aa, dist);
         float sa = sh * sh * sh * u_shadow_alpha * outside * u_alpha;
         acc = vec4(0.0, 0.0, 0.0, sa);
     }
 
-    // Interior luminous Liquid Glass: subtle edge-lensing refraction + adaptive frost.
+    // Interior luminous Liquid Glass: subtle edge-lensing refraction + adaptive frost + merged rim.
     if (dist < u_aa) {
         float mask = 1.0 - smoothstep(-u_aa, u_aa, dist);
-        vec2 n_dir = v_uv * 2.0 - 1.0;
-        float edge_zone = clamp(1.0 + dist / 18.0, 0.0, 1.0);
+        float vy = clamp(v_uv.y, 0.0, 1.0);
+        vec2 n_dir = vec2(0.0);
+        float caustic = 0.0;
+        vec2 bg_uv = v_bg_uv;
+        if (dist > -18.0) {
+            n_dir = v_uv * 2.0 - 1.0;
+            float edge_zone = clamp(1.0 + float(dist) / 18.0, 0.0, 1.0);
+            float ez2 = edge_zone * edge_zone;
+            bg_uv = clamp(v_bg_uv - n_dir * (ez2 * 0.012), 0.0, 1.0);
+            caustic = ez2 * edge_zone * 0.03 * u_rim_strength;
+        }
         vec3 base_rgb;
         float base_a;
         if (u_has_backdrop > 0.5) {
-            vec2 bg_uv = clamp(
-                v_bg_uv - n_dir * (edge_zone * edge_zone * 0.012),
-                0.0,
-                1.0
-            );
             vec3 bg = texture2D(u_blur, bg_uv).rgb;
             float luma = dot(bg, vec3(0.299, 0.587, 0.114));
             base_rgb = clamp(bg * (1.0 - u_tint * 0.55) + vec3(0.065 + luma * 0.11), 0.0, 1.0);
             base_a = clamp(0.95 + u_tint * 0.08, 0.95, 0.98);
         } else {
-            base_rgb = vec3(0.14, 0.15, 0.18) * (1.0 - u_tint * 0.35);
-            base_a = 0.84;
+            float edge_frost = clamp(1.0 + float(dist) / 22.0, 0.0, 1.0);
+            base_rgb = mix(
+                vec3(0.09, 0.10, 0.13),
+                vec3(0.20, 0.22, 0.27),
+                edge_frost * edge_frost * 0.55 + (1.0 - vy) * 0.28
+            );
+            base_a = clamp(0.24 + u_tint * 0.85, 0.34, 0.72);
         }
 
-        float vy = clamp(v_uv.y, 0.0, 1.0);
         float sheen = (1.0 - smoothstep(0.0, 0.38, vy)) * u_sheen_alpha;
-        float caustic = edge_zone * edge_zone * edge_zone * 0.03 * u_rim_strength;
         vec3 glass_rgb = clamp(base_rgb * (1.0 - sheen) + vec3(sheen + caustic), 0.0, 1.0);
         float ga = base_a * mask * u_alpha;
         acc = vec4(glass_rgb * ga, ga) + acc * (1.0 - ga);
-    }
 
-    // Razor-thin inside-masked Liquid Glass hairline rim (~1.5-2px at 1080p).
-    if (u_rim_strength > 0.001 && dist < u_aa) {
-        float d_rim = abs(dist + 0.35);
-        float edge_w = 0.40 + u_aa * 0.75;
-        if (d_rim < edge_w) {
-            float mask = 1.0 - smoothstep(-u_aa, u_aa, dist);
-            float rim_band = (1.0 - smoothstep(0.0, edge_w, d_rim)) * mask;
-            float vy = clamp(v_uv.y, 0.0, 1.0);
-            vec2 n_dir = v_uv * 2.0 - 1.0;
-            float corner_glint = clamp(abs(n_dir.x * n_dir.y) * 1.4, 0.0, 1.0);
-            float ri = (mix(0.32, 0.11, vy) + corner_glint * 0.12) * u_rim_strength;
-            float ra = clamp(rim_band * ri * u_alpha, 0.0, 1.0);
-            acc = vec4(vec3(ra), ra) + acc * (1.0 - ra);
+        // Razor-thin inside-masked Liquid Glass hairline rim (~1.5-2px at 1080p).
+        if (u_rim_strength > 0.001 && dist > -1.5) {
+            float d_rim = abs(float(dist) + 0.35);
+            float edge_w = 0.40 + float(u_aa) * 0.75;
+            if (d_rim < edge_w) {
+                float rim_band = (1.0 - smoothstep(0.0, edge_w, d_rim)) * mask;
+                float corner_glint = clamp(abs(n_dir.x * n_dir.y) * 1.4, 0.0, 1.0);
+                float ri = (mix(0.32, 0.11, vy) + corner_glint * 0.12) * u_rim_strength;
+                float ra = clamp(rim_band * ri * u_alpha, 0.0, 1.0);
+                acc = vec4(vec3(ra), ra) + acc * (1.0 - ra);
+            }
         }
     }
 
@@ -277,7 +282,6 @@ uniform float u_margin;
 
 varying vec2 v_p;
 varying vec2 v_uv;
-varying float v_ny;
 
 void main() {
     vec2 padded = u_rect.xy - vec2(u_margin) + a_pos * (u_rect.zw + vec2(u_margin * 2.0));
@@ -285,7 +289,6 @@ void main() {
     v_p = local - u_rect.zw * 0.5;
     vec2 card_uv = local / max(u_rect.zw, vec2(1.0));
     v_uv = u_uv_rect.xy + card_uv * u_uv_rect.zw;
-    v_ny = clamp(v_p.y / max(u_rect.w * 0.5, 1.0), -1.0, 1.0);
     vec2 ndc = vec2(
         (padded.x / u_canvas.x) * 2.0 - 1.0,
         1.0 - (padded.y / u_canvas.y) * 2.0
@@ -296,43 +299,34 @@ void main() {
 
 pub const FAST_TILE_FRAG: &str = r#"#version 100
 precision mediump float;
-#ifdef GL_FRAGMENT_PRECISION_HIGH
-#define HP highp
-#else
-#define HP mediump
-#endif
 
-varying HP vec2 v_p;
+varying vec2 v_p;
 varying vec2 v_uv;
-varying float v_ny;
 
 uniform sampler2D u_tex;
-uniform HP vec2 u_size;
-uniform HP float u_radius;
-uniform HP float u_aa;
+uniform vec2 u_size;
+uniform float u_radius;
+uniform float u_aa;
 uniform float u_alpha;
 
-HP float rounded_box_sdf(HP vec2 p, HP vec2 half_ext, HP float r) {
-    HP vec2 q = abs(p) - half_ext + vec2(r);
-#ifdef GL_FRAGMENT_PRECISION_HIGH
+float rounded_box_sdf(vec2 p, vec2 half_ext, float r) {
+    vec2 q = abs(p) - half_ext + vec2(r);
     return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
-#else
-    return length(max(q, 0.0) * 0.0625) * 16.0 + min(max(q.x, q.y), 0.0) - r;
-#endif
 }
 
 void main() {
-    HP vec2 half_ext = u_size * 0.5;
-    HP float r = min(u_radius, min(half_ext.x, half_ext.y));
-    HP float dist = rounded_box_sdf(v_p, half_ext, r);
+    vec2 half_ext = u_size * 0.5;
+    float r = min(u_radius, min(half_ext.x, half_ext.y));
+    float dist = rounded_box_sdf(v_p, half_ext, r);
 
     vec4 acc = vec4(0.0);
     if (dist > -u_aa) {
-        // Cheap directional resting shadow from shifted SDF approximation (zero 2nd SDF).
-        float sdist = dist - v_ny * 1.5;
-        float sh = clamp(1.0 - sdist / 8.5, 0.0, 1.0);
+        // Match SDF_CARD_FRAG resting shadow at lit = 0.0 (alpha=0.38, blur=10, drop_y=3).
+        float ny = clamp(v_p.y / max(half_ext.y, 1.0), -1.0, 1.0);
+        float sdist = dist - ny * 3.0;
+        float sh = 1.0 - smoothstep(-7.0, 10.0, sdist);
         float outside = smoothstep(-u_aa, u_aa, dist);
-        float sa = sh * sh * 0.28 * outside * u_alpha;
+        float sa = sh * sh * sh * 0.38 * outside * u_alpha;
         acc = vec4(0.0, 0.0, 0.0, sa);
     }
 
@@ -672,9 +666,11 @@ attribute vec2 a_pos;
 uniform mat4 u_transform;
 uniform float u_readback;
 varying vec2 v_uv;
+varying float v_norm_y;
 
 void main() {
     v_uv = (u_transform * vec4(a_pos.x, 1.0 - a_pos.y, 0.0, 1.0)).xy;
+    v_norm_y = a_pos.y;
     float y = (1.0 - 2.0 * a_pos.y) * (1.0 - 2.0 * u_readback);
     gl_Position = vec4(2.0 * a_pos.x - 1.0, y, 0.0, 1.0);
 }
@@ -685,9 +681,16 @@ pub const VIDEO_FRAG: &str = r#"#version 100
 precision mediump float;
 
 varying vec2 v_uv;
+varying float v_norm_y;
 uniform samplerExternalOES u_video;
+uniform float u_top_dim;
+uniform float u_dim_cutoff;
 
 void main() {
-    gl_FragColor = vec4(texture2D(u_video, v_uv).rgb, 1.0);
+    vec3 rgb = texture2D(u_video, v_uv).rgb;
+    if (v_norm_y < u_dim_cutoff) {
+        rgb *= u_top_dim;
+    }
+    gl_FragColor = vec4(rgb, 1.0);
 }
 "#;

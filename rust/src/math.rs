@@ -44,7 +44,16 @@ impl Spring {
         }
         let dist = (self.value - self.target).abs();
         let speed = self.velocity.abs();
-        if dist < 0.0005 && speed < 0.0005 {
+        let mag = self.target.abs();
+        let (dist_tol, vel_tol) = if mag > 2.0 {
+            let ulp = (mag * f32::EPSILON).max(1e-6);
+            let dtol = (mag * 5e-5).clamp(0.005, 0.02).max(ulp * 4.0);
+            let vtol = (dtol * 4.0).max(ulp * 120.0);
+            (dtol, vtol)
+        } else {
+            (0.0005, 0.0005)
+        };
+        if dist < dist_tol && speed < vel_tol {
             self.value = self.target;
             self.velocity = 0.0;
             false
@@ -374,5 +383,46 @@ mod tests {
         // Sampled y rows: 0, 2, 4, 6 (dark) and 8 (bright) -> full = 1/5 = 0.2, dock = 1.0
         assert!((full - 0.2).abs() < 1e-4, "full={full}");
         assert!((dock - 1.0).abs() < 1e-4, "dock={dock}");
+    }
+
+    #[test]
+    fn large_target_scroll_spring_settles_in_f32() {
+        let mut scroll = Spring::new(0.0, 190.0, 27.0);
+        scroll.target = 362.0;
+        let mut settled = false;
+        for _ in 0..120 {
+            if !scroll.step(1.0 / 60.0) {
+                settled = true;
+                break;
+            }
+        }
+        assert!(settled, "362.0 did not settle: val={} vel={}", scroll.value, scroll.velocity);
+        assert_eq!(scroll.value, 362.0);
+        assert_eq!(scroll.velocity, 0.0);
+
+        scroll.target = 0.0;
+        settled = false;
+        for _ in 0..120 {
+            if !scroll.step(1.0 / 60.0) {
+                settled = true;
+                break;
+            }
+        }
+        assert!(settled, "return to 0.0 did not settle: val={} vel={}", scroll.value, scroll.velocity);
+        assert_eq!(scroll.value, 0.0);
+        assert_eq!(scroll.velocity, 0.0);
+
+        let mut big = Spring::new(0.0, 190.0, 27.0);
+        big.target = 2500.0;
+        settled = false;
+        for _ in 0..150 {
+            if !big.step(1.0 / 60.0) {
+                settled = true;
+                break;
+            }
+        }
+        assert!(settled, "2500.0 did not settle: val={} vel={}", big.value, big.velocity);
+        assert_eq!(big.value, 2500.0);
+        assert_eq!(big.velocity, 0.0);
     }
 }

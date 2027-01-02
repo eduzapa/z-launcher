@@ -1,5 +1,7 @@
 package com.eduzapa.zlauncher
 
+import android.hardware.HardwareBuffer
+
 
 object NativeBridge {
     init {
@@ -31,10 +33,17 @@ object NativeBridge {
     const val KEY_ONBOARDING_COMPLETE = 22
     const val KEY_OPEN_ACCESSIBILITY = 23
     const val KEY_TOGGLE_SCREENSAVER = 24
+    const val KEY_SELECT_VIDEO_MODE_STANDARD = 25
+    const val KEY_SELECT_VIDEO_MODE_NATIVE_4K = 26
+    const val KEY_OPEN_AERIAL_VIEWS = 27
+
+    const val VIDEO_MODE_STANDARD = 0
+    const val VIDEO_MODE_NATIVE_4K = 1
 
     const val ACCESSIBILITY_OFF = 0
     const val ACCESSIBILITY_ACTIVE = 1
     const val ACCESSIBILITY_BLOCKED = 2
+    const val ACCESSIBILITY_RESTRICTED = 3
 
     const val UPDATE_NONE = 0
     const val UPDATE_AVAILABLE = 1
@@ -90,8 +99,22 @@ object NativeBridge {
     external fun nativeSurfaceCreated(handle: Long): Boolean
     external fun nativeIsLegacyGpu(handle: Long): Boolean
     external fun nativeGetMaxTextureSize(handle: Long): Int
+    external fun nativeSupportsHardwareBufferBackdrop(handle: Long): Boolean
+    external fun nativeNeedsBackdropSample(handle: Long): Boolean
+    external fun nativeHardwareBufferBackdrop(
+        handle: Long,
+        buffer: HardwareBuffer,
+        cropLeft: Int,
+        cropTop: Int,
+        cropRight: Int,
+        cropBottom: Int,
+        bufW: Int,
+        bufH: Int,
+        nowNs: Long,
+        forceImmediate: Boolean,
+    ): Boolean
     external fun nativeSurfaceChanged(handle: Long, width: Int, height: Int)
-    external fun nativeRenderFrame(handle: Long, nowNanos: Long)
+    external fun nativeRenderFrame(handle: Long, nowNanos: Long): Boolean
     external fun nativeSetApps(
         handle: Long,
         dockPackages: Array<String>,
@@ -122,6 +145,15 @@ object NativeBridge {
         width: Int,
         height: Int,
         crossfade: Boolean,
+    )
+    external fun nativeSetVideoRenderMode(
+        handle: Long,
+        mode: Int,
+        supported: Boolean,
+    )
+    external fun nativeSetExternalVideoRendering(
+        handle: Long,
+        rendering: Boolean,
     )
     external fun nativeVideoFrame(handle: Long, texture: Int, matrix: FloatArray, nowNs: Long)
     external fun nativeSetClockText(

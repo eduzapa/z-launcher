@@ -2,9 +2,12 @@ package com.eduzapa.zlauncher
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityServiceInfo
+import android.app.AppOpsManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.os.Build
+import android.os.Process
 import android.os.SystemClock
 import android.os.UserManager
 import android.provider.Settings
@@ -99,6 +102,7 @@ class HomeAccessibilityService : AccessibilityService() {
     companion object {
         private const val TAG = "ZLauncher"
         private const val DEBOUNCE_MS = 350L
+        private const val OPSTR_ACCESS_RESTRICTED_SETTINGS = "android:access_restricted_settings"
 
         private val connected = AtomicBoolean(false)
         @Volatile private var activeInstance: WeakReference<HomeAccessibilityService>? = null
@@ -163,6 +167,34 @@ class HomeAccessibilityService : AccessibilityService() {
 
         fun isBlockedBySystem(context: Context): Boolean =
             isEnabledInSettings(context) && !isRunning(context)
+
+        fun isRestrictedBySystem(context: Context): Boolean {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return false
+            return DefaultLauncherPolicy.isRestrictedSettingsBlocked(
+                sdkInt = Build.VERSION.SDK_INT,
+                appOpsRawMode = readRestrictedSettingsAppOpMode(context),
+                packageSource = readPackageSource(context),
+            )
+        }
+
+        private fun readRestrictedSettingsAppOpMode(context: Context): Int? {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+            return runCatching {
+                val appOps = context.getSystemService(AppOpsManager::class.java) ?: return@runCatching null
+                appOps.unsafeCheckOpRawNoThrow(
+                    OPSTR_ACCESS_RESTRICTED_SETTINGS,
+                    Process.myUid(),
+                    context.packageName,
+                )
+            }.getOrNull()
+        }
+
+        private fun readPackageSource(context: Context): Int? {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return null
+            return runCatching {
+                context.packageManager.getInstallSourceInfo(context.packageName).packageSource
+            }.getOrNull()
+        }
 
         fun markMainActivityShown(context: Context) {
             shownBootCount = currentBootCount(context)

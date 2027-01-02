@@ -59,10 +59,50 @@ pub fn classify_gpu_profile(version: &str, renderer: &str, max_texture_size: u32
             blur_w: 160,
             blur_h: 90,
             light_blur_only: false,
-            video_sample_interval_ns: 400_000_000,
+            video_sample_interval_ns: 650_000_000,
             max_texture_size: safe_max_tex,
         }
     }
+}
+
+unsafe fn init_video_layer(
+    gpu_profile: &GpuProfile,
+    blur_a: Option<FboTarget>,
+    blur_b: Option<FboTarget>,
+) -> Result<VideoLayer, String> {
+    let program = compile_program(VIDEO_VERT, VIDEO_FRAG, &[(0, "a_pos")], "aerial")?;
+    glUseProgram(program);
+    glUniform1i(uniform_loc(program, "u_video"), 0);
+    let sample = create_fbo_target(gpu_profile.blur_w, gpu_profile.blur_h)
+        .ok()
+        .or_else(|| {
+            if gpu_profile.blur_w != 128 || gpu_profile.blur_h != 64 {
+                create_fbo_target(128, 64).ok()
+            } else {
+                None
+            }
+        });
+    let read_target = blur_b.or(blur_a).or(sample);
+    let pixels = read_target
+        .map(|t| vec![0u8; (t.width * t.height * 4) as usize])
+        .unwrap_or_default();
+    Ok(VideoLayer {
+        program,
+        transform_loc: uniform_loc(program, "u_transform"),
+        readback_loc: uniform_loc(program, "u_readback"),
+        top_dim_loc: uniform_loc(program, "u_top_dim"),
+        dim_cutoff_loc: uniform_loc(program, "u_dim_cutoff"),
+        texture: 0,
+        transform: [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ],
+        sample,
+        last_sample: 0,
+        pixels,
+    })
 }
 
 pub struct GlTexture {
@@ -75,6 +115,8 @@ struct VideoLayer {
     program: GLuint,
     transform_loc: GLint,
     readback_loc: GLint,
+    top_dim_loc: GLint,
+    dim_cutoff_loc: GLint,
     texture: GLuint,
     transform: [f32; 16],
     sample: Option<FboTarget>,
@@ -122,6 +164,10 @@ pub struct Renderer {
 
     raw_backdrop: Option<GlTexture>,
     video: Option<VideoLayer>,
+    hb_video_tex: GLuint,
+    pub hardware_buffer_backdrop_supported: bool,
+    last_video_frame: Option<FboTarget>,
+    pub has_last_video_frame: bool,
     blur_a: Option<FboTarget>,
     blur_b: Option<FboTarget>,
     blur_prev: Option<FboTarget>,
@@ -490,10 +536,24 @@ impl Renderer {
                 }
             };
 
+        let (video, video_shader_failed) = match init_video_layer(&gpu_profile, blur_a, blur_b) {
+            Ok(layer) => (Some(layer), false),
+            Err(e) => {
+                error!("Video shader unavailable: {e}");
+                (None, true)
+            }
+        };
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glBindBuffer(GL_ARRAY_BUFFER, quad_vbo);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 8, ptr::null());
+        glDisableVertexAttribArray(1);
+
+        let hardware_buffer_backdrop_supported = hardware_buffer_egl_supported();
         let atlas_dim = max_tex.min(1024);
         let atlas = TextAtlas::new(atlas_dim, atlas_dim);
         info!(
-            "GL initialized: vendor={vendor} renderer={renderer} version={version} max_tex={max_tex} tier={:?} blur={}x{}",
+            "GL initialized: vendor={vendor} renderer={renderer} version={version} max_tex={max_tex} tier={:?} blur={}x{} ahb_egl={hardware_buffer_backdrop_supported}",
             gpu_profile.tier, gpu_profile.blur_w, gpu_profile.blur_h
         );
         let gl_err = glGetError();
@@ -504,7 +564,7 @@ impl Renderer {
         Ok(Self {
             quad_vbo,
             gpu_profile,
-            video_shader_failed: false,
+            video_shader_failed,
             sdf_prog,
             sdf_loc,
             glass_prog,
@@ -528,7 +588,11 @@ impl Renderer {
             wallpaper_prog,
             wallpaper_loc,
             raw_backdrop: None,
-            video: None,
+            video,
+            hb_video_tex: 0,
+            hardware_buffer_backdrop_supported,
+            last_video_frame: None,
+            has_last_video_frame: false,
             blur_a,
             blur_b,
             blur_prev,
@@ -743,6 +807,8 @@ impl Renderer {
     ) {
         glBindFramebuffer(GL_FRAMEBUFFER, dst.fbo);
         glViewport(0, 0, dst.width as GLsizei, dst.height as GLsizei);
+        glClearColor(0.0, 0.0, 0.0, 1.0);
+        glClear(GL_COLOR_BUFFER_BIT);
         glUseProgram(self.blur_mix_prog);
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, prev.tex);
@@ -796,6 +862,8 @@ impl Renderer {
     ) {
         glBindFramebuffer(GL_FRAMEBUFFER, dst.fbo);
         glViewport(0, 0, dst.width as GLsizei, dst.height as GLsizei);
+        glClearColor(0.0, 0.0, 0.0, 1.0);
+        glClear(GL_COLOR_BUFFER_BIT);
         glUseProgram(prog);
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, src_tex);
@@ -806,15 +874,14 @@ impl Renderer {
         glDrawArrays(GL_TRIANGLES, 0, 6);
     }
 
-    pub unsafe fn begin_frame(&self, clear: bool) {
+    pub unsafe fn begin_frame(&mut self, transparent: bool) {
+        self.atlas.begin_frame();
         glDisable(GL_DEPTH_TEST);
         glDisable(GL_CULL_FACE);
+        glClearColor(0.0, 0.0, 0.0, if transparent { 0.0 } else { 1.0 });
+        glClear(GL_COLOR_BUFFER_BIT);
         glEnable(GL_BLEND);
         glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-        if clear {
-            glClearColor(0.0, 0.0, 0.0, 0.0);
-            glClear(GL_COLOR_BUFFER_BIT);
-        }
         self.bind_quad_vertices();
     }
 
@@ -827,43 +894,23 @@ impl Renderer {
             video.transform = transform;
             return true;
         }
-        let program = match compile_program(VIDEO_VERT, VIDEO_FRAG, &[(0, "a_pos")], "aerial") {
-            Ok(id) => id,
+        match init_video_layer(&self.gpu_profile, self.blur_a, self.blur_b) {
+            Ok(mut layer) => {
+                layer.texture = texture;
+                layer.transform = transform;
+                self.video = Some(layer);
+                true
+            }
             Err(e) => {
                 error!("Video shader unavailable: {e}");
                 self.video_shader_failed = true;
-                return false;
+                false
             }
-        };
-        glUseProgram(program);
-        glUniform1i(uniform_loc(program, "u_video"), 0);
-        let sample = create_fbo_target(self.gpu_profile.blur_w, self.gpu_profile.blur_h)
-            .ok()
-            .or_else(|| {
-                if self.gpu_profile.blur_w != 128 || self.gpu_profile.blur_h != 64 {
-                    create_fbo_target(128, 64).ok()
-                } else {
-                    None
-                }
-            });
-        let pixels = sample
-            .map(|t| vec![0u8; (t.width * t.height * 4) as usize])
-            .unwrap_or_default();
-        self.video = Some(VideoLayer {
-            program,
-            transform_loc: uniform_loc(program, "u_transform"),
-            readback_loc: uniform_loc(program, "u_readback"),
-            texture,
-            transform,
-            sample,
-            last_sample: 0,
-            pixels,
-        });
-        true
+        }
     }
 
-    pub unsafe fn draw_video(&self, readback: bool) {
-        let Some(video) = self.video.as_ref() else { return };
+    pub unsafe fn draw_video(&self, readback: bool, top_dim: f32, dim_cutoff: f32) {
+        let Some(video) = self.video.as_ref().filter(|v| v.texture != 0) else { return };
         glDisable(GL_BLEND);
         self.bind_quad_vertices();
         glUseProgram(video.program);
@@ -871,34 +918,237 @@ impl Renderer {
         glBindTexture(GL_TEXTURE_EXTERNAL_OES, video.texture);
         glUniformMatrix4fv(video.transform_loc, 1, GL_FALSE, video.transform.as_ptr());
         glUniform1f(video.readback_loc, if readback { 1.0 } else { 0.0 });
+        glUniform1f(video.top_dim_loc, top_dim);
+        glUniform1f(video.dim_cutoff_loc, dim_cutoff);
         glDrawArrays(GL_TRIANGLES, 0, 6);
         glEnable(GL_BLEND);
     }
 
-    // Only read the small dock sample on new video frames, never the full screen.
-    pub unsafe fn sample_video(&mut self, now: u64) -> Option<(&[u8], u32, u32)> {
-        let video = self.video.as_ref()?;
-        let target = video.sample?;
-        if now.saturating_sub(video.last_sample) < self.gpu_profile.video_sample_interval_ns {
-            return None;
+    pub unsafe fn ensure_hb_video_texture(&mut self) -> GLuint {
+        if self.hb_video_tex != 0 {
+            return self.hb_video_tex;
         }
+        let mut id = 0;
+        glGenTextures(1, &mut id);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_EXTERNAL_OES, id);
+        glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glBindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
+        self.hb_video_tex = id;
+        id
+    }
+
+    pub fn reset_video_sample_timer(&mut self) {
+        if let Some(video) = self.video.as_mut() {
+            video.last_sample = 0;
+        }
+    }
+
+    pub fn clear_last_video_frame(&mut self) {
+        self.has_last_video_frame = false;
+    }
+
+    unsafe fn capture_last_video_frame_locked(&mut self) {
+        if !self.video.as_ref().is_some_and(|v| v.texture != 0) {
+            return;
+        }
+        let target_w = self.surface_w.clamp(640, 1920);
+        let target_h = self.surface_h.clamp(360, 1080);
+        let need_alloc = self
+            .last_video_frame
+            .is_none_or(|f| f.width != target_w || f.height != target_h);
+        if need_alloc {
+            if let Some(old) = self.last_video_frame.take() {
+                delete_fbo_target(old);
+            }
+            self.last_video_frame = create_fbo_target(target_w, target_h)
+                .ok()
+                .or_else(|| create_fbo_target(960, 540).ok());
+        }
+        let Some(fbo) = self.last_video_frame else {
+            return;
+        };
+        glDisable(GL_BLEND);
+        self.bind_quad_vertices();
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo.fbo);
+        glViewport(0, 0, fbo.width as GLsizei, fbo.height as GLsizei);
+        glClearColor(0.0, 0.0, 0.0, 1.0);
+        glClear(GL_COLOR_BUFFER_BIT);
+        self.draw_video(true, 1.0, 0.0);
+        self.has_last_video_frame = true;
+    }
+
+    pub unsafe fn draw_last_video_frame(
+        &self,
+        alpha: f32,
+        opaque: bool,
+        top_dim: f32,
+        dim_cutoff: f32,
+    ) -> bool {
+        if !self.has_last_video_frame {
+            return false;
+        }
+        let Some(fbo) = self.last_video_frame else {
+            return false;
+        };
+        let tex = GlTexture {
+            id: fbo.tex,
+            width: fbo.width,
+            height: fbo.height,
+        };
+        self.draw_wallpaper(None, &tex, 1.0, alpha, opaque, top_dim, dim_cutoff);
+        true
+    }
+
+    // Downsample video directly on the GPU into blur_a/blur_b and read back only the tiny
+    // luma target (40x22 on Standard, 64x32 on Legacy) for brightness/tint analysis.
+    pub unsafe fn prepare_video_backdrop_sample(
+        &mut self,
+        now: u64,
+        force_immediate: bool,
+        capture_last_frame: bool,
+    ) -> Option<(&[u8], u32, u32)> {
+        let (target, a, b_opt) = {
+            let video = self.video.as_ref().filter(|v| v.texture != 0)?;
+            let target = video.sample?;
+            if !force_immediate
+                && now.saturating_sub(video.last_sample) < self.gpu_profile.video_sample_interval_ns
+            {
+                return None;
+            }
+            let a = self.blur_a?;
+            (target, a, self.blur_b)
+        };
+
+        // Run before target/readback so glReadPixels guarantees the GPU finished reading hb_video_tex.
+        if capture_last_frame {
+            self.capture_last_video_frame_locked();
+        }
+
+        glDisable(GL_BLEND);
+        self.bind_quad_vertices();
         glBindFramebuffer(GL_FRAMEBUFFER, target.fbo);
         glViewport(0, 0, target.width as GLsizei, target.height as GLsizei);
-        self.draw_video(true);
+        glClearColor(0.0, 0.0, 0.0, 1.0);
+        glClear(GL_COLOR_BUFFER_BIT);
+        self.draw_video(true, 1.0, 0.0);
+
+        // draw_video re-enables GL_BLEND; turn it back off for offscreen downsample passes.
+        glDisable(GL_BLEND);
+        let first_offset = if b_opt.is_some() { 1.8 } else { 2.4 };
+        self.run_blur_pass(
+            self.blur_down_prog,
+            &self.blur_down_loc,
+            target.tex,
+            target.width,
+            target.height,
+            a,
+            true,
+            first_offset,
+        );
+        let read_target = if let Some(b) = b_opt {
+            self.run_blur_pass(
+                self.blur_down_prog,
+                &self.blur_down_loc,
+                a.tex,
+                a.width,
+                a.height,
+                b,
+                false,
+                2.2,
+            );
+            b
+        } else {
+            a
+        };
+
+        let rw = read_target.width;
+        let rh = read_target.height;
+        let byte_len = (rw * rh * 4) as usize;
         let video = self.video.as_mut()?;
+        if video.pixels.len() != byte_len {
+            video.pixels.resize(byte_len, 0);
+        }
+        glBindFramebuffer(GL_FRAMEBUFFER, read_target.fbo);
         glReadPixels(
             0,
             0,
-            target.width as GLsizei,
-            target.height as GLsizei,
+            rw as GLsizei,
+            rh as GLsizei,
             GL_RGBA,
             GL_UNSIGNED_BYTE,
             video.pixels.as_mut_ptr().cast(),
         );
+        // Flip rows vertically in-place so row 0 is the top of the screen (bottom 28% = Dock).
+        let row_bytes = (rw * 4) as usize;
+        let h = rh as usize;
+        for y in 0..(h / 2) {
+            let top = y * row_bytes;
+            let bot = (h - 1 - y) * row_bytes;
+            let (left, right) = video.pixels.split_at_mut(bot);
+            left[top..top + row_bytes].swap_with_slice(&mut right[..row_bytes]);
+        }
+
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         glViewport(0, 0, self.surface_w as GLsizei, self.surface_h as GLsizei);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
         video.last_sample = now;
-        Some((&video.pixels, target.width, target.height))
+        Some((&video.pixels, rw, rh))
+    }
+
+    pub unsafe fn commit_video_backdrop_blur(&mut self, need_heavy: bool) {
+        if self.has_backdrop {
+            if self.blur_blend < 0.99 {
+                if let (Some(prev), Some(curr), Some(mixed)) =
+                    (self.blur_prev, self.blur_curr, self.blur_mixed)
+                {
+                    glDisable(GL_BLEND);
+                    self.bind_quad_vertices();
+                    self.run_blur_mix(prev, curr, mixed, self.blur_blend, 1.0);
+                    std::mem::swap(&mut self.blur_prev, &mut self.blur_mixed);
+                }
+            } else {
+                std::mem::swap(&mut self.blur_prev, &mut self.blur_curr);
+            }
+            self.blur_blend = 0.0;
+        } else {
+            self.blur_blend = 1.0;
+        }
+
+        let (Some(a), Some(prev), Some(curr)) = (self.blur_a, self.blur_prev, self.blur_curr) else {
+            return;
+        };
+
+        glDisable(GL_BLEND);
+        self.bind_quad_vertices();
+        if let Some(b) = self.blur_b {
+            self.run_blur_pass(self.blur_up_prog, &self.blur_up_loc, b.tex, b.width, b.height, a, false, 2.6);
+            self.run_blur_pass(self.blur_up_prog, &self.blur_up_loc, a.tex, a.width, a.height, curr, false, 3.0);
+            self.heavy_blur_dirty = self.heavy_blur.is_some();
+            self.blur_mix_dirty = true;
+            if need_heavy && self.heavy_blur.is_some() {
+                self.update_heavy_blur_locked();
+            }
+        } else {
+            self.run_blur_pass(self.blur_up_prog, &self.blur_up_loc, a.tex, a.width, a.height, curr, false, 3.2);
+            self.heavy_blur_dirty = false;
+            self.blur_mix_dirty = true;
+        }
+
+        if !self.has_backdrop {
+            self.run_blur_pass(self.blur_up_prog, &self.blur_up_loc, curr.tex, curr.width, curr.height, prev, false, 0.0);
+            self.blur_blend = 1.0;
+        }
+
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glViewport(0, 0, self.surface_w as GLsizei, self.surface_h as GLsizei);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+        self.has_backdrop = true;
     }
 
     pub unsafe fn draw_fast_backdrop(&self, tint: f32, alpha: f32, opaque: bool) {
@@ -981,7 +1231,7 @@ impl Renderer {
         glUniform2f(l.canvas, self.canvas_w, self.canvas_h);
         glUniform4f(l.rect, rect[0], rect[1], rect[2], rect[3]);
         glUniform4f(l.uv_rect, uv_rect[0], uv_rect[1], uv_rect[2], uv_rect[3]);
-        glUniform1f(l.margin, 7.0);
+        glUniform1f(l.margin, 12.0);
         glUniform2f(l.size, rect[2], rect[3]);
         glUniform1f(l.radius, radius);
         glUniform1f(l.aa, self.aa_dp);
@@ -1203,7 +1453,7 @@ mod tests {
             assert_eq!(p.tier, GpuTier::Standard, "expected Standard for {ver} / {ren}");
             assert!(!p.light_blur_only);
             assert_eq!((p.blur_w, p.blur_h), (160, 90));
-            assert_eq!(p.video_sample_interval_ns, 400_000_000);
+            assert_eq!(p.video_sample_interval_ns, 650_000_000);
         }
     }
 }

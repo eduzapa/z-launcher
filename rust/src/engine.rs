@@ -1,8 +1,11 @@
 use std::collections::VecDeque;
+use std::os::raw::c_void;
 use std::sync::Mutex;
 use std::time::Instant;
 
-use log::info;
+use log::{info, warn};
+
+use crate::gl::{hardware_buffer_crop_matrix, BoundHardwareBufferImage};
 
 use crate::math::{
     argb_to_rgb, compute_dock_tint_and_clock_shade, compute_frame_luma_summary,
@@ -44,7 +47,7 @@ const CC_W: f32 = 280.0;
 const CC_H: f32 = 504.0;
 const CC_RADIUS: f32 = 28.0;
 const CC_MAX_ITEMS: usize = 8;
-const CC_SUB_MAX_ITEMS: usize = 4;
+const CC_SUB_MAX_ITEMS: usize = 6;
 const PICKER_MAX_ITEMS: usize = 5;
 const POP_W: f32 = 264.0;
 
@@ -58,6 +61,7 @@ const ART_PAD_X: f32 = 0.15;
 const ART_PAD_Y: f32 = 0.20;
 
 const MAX_UPLOADS_PER_FRAME: usize = 4;
+const RESUME_VEIL_HOLD_SECS: f32 = 0.45;
 
 // Android KeyEvent constants.
 const ACTION_DOWN: i32 = 0;
@@ -99,13 +103,20 @@ pub const KEY_BUMP: i32 = 21;
 pub const KEY_ONBOARDING_COMPLETE: i32 = 22;
 pub const KEY_OPEN_ACCESSIBILITY: i32 = 23;
 pub const KEY_TOGGLE_SCREENSAVER: i32 = 24;
+pub const KEY_SELECT_VIDEO_MODE_STANDARD: i32 = 25;
+pub const KEY_SELECT_VIDEO_MODE_NATIVE_4K: i32 = 26;
+pub const KEY_OPEN_AERIAL_VIEWS: i32 = 27;
 
 pub const ACCESSIBILITY_OFF: i32 = 0;
 pub const ACCESSIBILITY_ACTIVE: i32 = 1;
 pub const ACCESSIBILITY_BLOCKED: i32 = 2;
+pub const ACCESSIBILITY_RESTRICTED: i32 = 3;
 
 pub(crate) const WALLPAPER_AERIAL: i32 = 0;
 pub(crate) const WALLPAPER_STATIC: i32 = 1;
+
+pub(crate) const VIDEO_MODE_STANDARD: i32 = 0;
+pub(crate) const VIDEO_MODE_NATIVE_4K: i32 = 1;
 
 pub const UPDATE_NONE: i32 = 0;
 pub const UPDATE_AVAILABLE: i32 = 1;
@@ -135,15 +146,18 @@ enum ControlCenterPage {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WallpaperSubItem {
     Source,
+    VideoMode,
     InstallAerialViews,
     NextWallpaper,
     Rotation,
     Screensaver,
+    OpenAerialViews,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PickerKind {
     WallpaperSource,
+    VideoMode,
     Rotation,
     Screensaver,
 }
@@ -167,6 +181,21 @@ fn normalize_screensaver_delay(sec: i32) -> i32 {
         0 | 15 | 30 | 60 | 120 => sec,
         _ => 30,
     }
+}
+
+fn compute_frame_dts(raw_dt: f32, display_hz: i32, just_woke: bool) -> (f32, f32) {
+    let nom_dt = 1.0 / (display_hz.max(30) as f32);
+    let ambient_dt = if raw_dt > 0.1 {
+        nom_dt
+    } else {
+        raw_dt.clamp(0.001, 0.05)
+    };
+    let ui_dt = if raw_dt > 0.1 || (just_woke && raw_dt > nom_dt * 1.35) {
+        nom_dt
+    } else {
+        ambient_dt
+    };
+    (ambient_dt, ui_dt)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -283,6 +312,11 @@ struct SharedState {
     cc_open: Spring,
     dock_tint: Spring,
     wallpaper_alpha: Spring,
+    aerial_veil: Spring,
+    resume_veil_hold_secs: f32,
+    ever_rendered_video: bool,
+    video_render_mode: i32,
+    native_4k_supported: bool,
     press_down_mode: Option<Mode>,
     long_pressed: bool,
     pending_launch: Option<String>,
@@ -317,6 +351,8 @@ struct SharedState {
     backdrop_w: u32,
     backdrop_h: u32,
     backdrop_dirty: bool,
+    backdrop_defer_secs: f32,
+    just_woke_ui: bool,
     backdrop_filter: BackdropStabilityFilter,
     backdrop_glitch_drops: u32,
     trim_requested: bool,
@@ -368,6 +404,11 @@ impl SharedState {
             cc_open: Spring::new(0.0, 380.0, 34.0),
             dock_tint: Spring::new(0.16, 30.0, 10.0),
             wallpaper_alpha: Spring::new(1.0, 140.0, 22.0),
+            aerial_veil: Spring::new(0.0, 120.0, 22.0),
+            resume_veil_hold_secs: 0.0,
+            ever_rendered_video: false,
+            video_render_mode: VIDEO_MODE_STANDARD,
+            native_4k_supported: false,
             press_down_mode: None,
             long_pressed: false,
             pending_launch: None,
@@ -400,6 +441,8 @@ impl SharedState {
             backdrop_w: 0,
             backdrop_h: 0,
             backdrop_dirty: false,
+            backdrop_defer_secs: 0.0,
+            just_woke_ui: false,
             backdrop_filter: BackdropStabilityFilter::new(),
             backdrop_glitch_drops: 0,
             trim_requested: false,
@@ -426,6 +469,23 @@ impl SharedState {
     fn cc_sub_items(&self) -> Vec<WallpaperSubItem> {
         if self.wallpaper_source == WALLPAPER_AERIAL && !self.aerial_installed {
             vec![WallpaperSubItem::Source, WallpaperSubItem::InstallAerialViews]
+        } else if self.wallpaper_source == WALLPAPER_AERIAL && self.native_4k_supported {
+            vec![
+                WallpaperSubItem::Source,
+                WallpaperSubItem::VideoMode,
+                WallpaperSubItem::NextWallpaper,
+                WallpaperSubItem::Rotation,
+                WallpaperSubItem::Screensaver,
+                WallpaperSubItem::OpenAerialViews,
+            ]
+        } else if self.wallpaper_source == WALLPAPER_AERIAL {
+            vec![
+                WallpaperSubItem::Source,
+                WallpaperSubItem::NextWallpaper,
+                WallpaperSubItem::Rotation,
+                WallpaperSubItem::Screensaver,
+                WallpaperSubItem::OpenAerialViews,
+            ]
         } else {
             vec![
                 WallpaperSubItem::Source,
@@ -439,6 +499,7 @@ impl SharedState {
     fn picker_count(&self) -> usize {
         match self.picker_kind {
             PickerKind::WallpaperSource => 2,
+            PickerKind::VideoMode => 2,
             PickerKind::Rotation => 4,
             PickerKind::Screensaver => 5,
         }
@@ -916,6 +977,9 @@ impl Engine {
             s.aerial_installed = installed;
             if !installed && s.wallpaper_source == WALLPAPER_AERIAL {
                 s.video_rendering = false;
+                s.ever_rendered_video = false;
+                s.resume_veil_hold_secs = 0.0;
+                s.aerial_veil.snap(0.0);
                 s.backdrop_w = 0;
                 s.backdrop_dirty = false;
                 s.wallpaper_alpha.target = 1.0;
@@ -924,7 +988,10 @@ impl Engine {
                 if !installed
                     && s.wallpaper_source == WALLPAPER_AERIAL
                     && s.mode == Mode::ControlCenterPicker
-                    && matches!(s.picker_kind, PickerKind::Rotation | PickerKind::Screensaver)
+                    && matches!(
+                        s.picker_kind,
+                        PickerKind::VideoMode | PickerKind::Rotation | PickerKind::Screensaver
+                    )
                 {
                     s.mode = Mode::ControlCenter;
                 }
@@ -952,6 +1019,7 @@ impl Engine {
                 let is_sys = s.is_system_default;
                 let is_acc = s.accessibility_state == ACCESSIBILITY_ACTIVE;
                 s.onboarding.activate(is_sys, is_acc);
+                s.just_woke_ui = true;
                 s.update_focus_targets();
             } else if s.mode == Mode::Onboarding {
                 s.mode = if s.dock.is_empty() && !s.grid.is_empty() {
@@ -960,6 +1028,7 @@ impl Engine {
                     Mode::Dock
                 };
                 s.onboarding.open.snap(0.0);
+                s.just_woke_ui = true;
                 s.update_focus_targets();
             }
         }
@@ -1075,6 +1144,8 @@ impl Engine {
             // A new context cannot display a texture from the old decoder surface.
             s.video_rendering = false;
             s.wallpaper_alpha.snap(1.0);
+            s.resume_veil_hold_secs = 0.0;
+            s.aerial_veil.snap(0.0);
             s.backdrop_dirty = s.backdrop_w > 0 && !s.backdrop_staging.is_empty();
         }
         if let Ok(mut last) = self.last_frame_ns.lock() {
@@ -1097,6 +1168,28 @@ impl Engine {
             .ok()
             .and_then(|r| r.as_ref().map(|ren| ren.gpu_profile.max_texture_size as i32))
             .unwrap_or(2048)
+    }
+
+    pub fn supports_hardware_buffer_backdrop(&self) -> bool {
+        self.renderer
+            .lock()
+            .ok()
+            .and_then(|r| r.as_ref().map(|ren| ren.hardware_buffer_backdrop_supported))
+            .unwrap_or(false)
+    }
+
+    pub fn needs_backdrop_sample(&self) -> bool {
+        self.state
+            .lock()
+            .map(|s| {
+                s.video_render_mode == VIDEO_MODE_NATIVE_4K
+                    && s.wallpaper_source == WALLPAPER_AERIAL
+                    && s.aerial_installed
+                    && !(s.mode == Mode::Screensaver && s.screensaver_hide.value >= 0.99)
+                    && (s.home_scroll.value / DOCK_SCROLL_DIST) < 0.995
+                    && s.hidden_open.value < 0.995
+            })
+            .unwrap_or(false)
     }
 
     pub fn surface_changed(&self, width: u32, height: u32) {
@@ -1178,6 +1271,7 @@ impl Engine {
                     t.lit.snap(1.0);
                 }
             }
+            s.just_woke_ui = true;
             info!("Apps synced: dock={dock_len}, grid={grid_len}, hidden={hidden_len}");
         }
     }
@@ -1220,6 +1314,7 @@ impl Engine {
     }
 
     pub fn set_wallpaper_mode(&self, source_mode: i32, status_text: String, static_pack_count: i32) {
+        let mut r_guard = self.renderer.lock().ok();
         if let Ok(mut s) = self.state.lock() {
             let new_mode = if source_mode == WALLPAPER_STATIC {
                 WALLPAPER_STATIC
@@ -1232,23 +1327,38 @@ impl Engine {
             s.static_pack_count = static_pack_count.max(1);
             if new_mode == WALLPAPER_STATIC {
                 s.video_rendering = false;
+                s.ever_rendered_video = false;
+                s.resume_veil_hold_secs = 0.0;
+                s.aerial_veil.snap(0.0);
                 s.backdrop_w = 0;
                 s.backdrop_dirty = false;
                 s.wallpaper_alpha.target = 1.0;
                 if mode_changed {
                     s.wallpaper_alpha.snap(1.0);
                 }
+                if let Some(ren) = r_guard.as_mut().and_then(|g| g.as_mut()) {
+                    ren.clear_last_video_frame();
+                }
             } else if mode_changed {
+                s.ever_rendered_video = false;
+                s.resume_veil_hold_secs = 0.0;
+                s.aerial_veil.snap(0.0);
                 s.backdrop_w = 0;
                 s.backdrop_dirty = false;
                 s.wallpaper_alpha.snap(1.0);
             }
             if mode_changed {
                 s.backdrop_filter.reset();
-                if new_mode == WALLPAPER_AERIAL
-                    && !s.aerial_installed
-                    && s.mode == Mode::ControlCenterPicker
-                    && matches!(s.picker_kind, PickerKind::Rotation | PickerKind::Screensaver)
+                if s.mode == Mode::ControlCenterPicker
+                    && ((new_mode == WALLPAPER_STATIC && s.picker_kind == PickerKind::VideoMode)
+                        || (new_mode == WALLPAPER_AERIAL
+                            && !s.aerial_installed
+                            && matches!(
+                                s.picker_kind,
+                                PickerKind::VideoMode
+                                    | PickerKind::Rotation
+                                    | PickerKind::Screensaver
+                            )))
                 {
                     s.mode = Mode::ControlCenter;
                 }
@@ -1265,6 +1375,7 @@ impl Engine {
                 let in_onb = s.mode == Mode::Onboarding;
                 let aerial_inst = s.aerial_installed;
                 s.onboarding.sync_wallpaper_flags(in_onb, new_mode, aerial_inst);
+                s.just_woke_ui = true;
                 s.update_focus_targets();
             }
         }
@@ -1286,20 +1397,114 @@ impl Engine {
         }
     }
 
-    pub fn submit_backdrop_slice(&self, rgba: &[u8], width: u32, height: u32) {
-        if let Ok(s) = self.state.lock() {
-            if s.wallpaper_source == WALLPAPER_STATIC {
+    pub fn set_video_render_mode(&self, mode: i32, supported: bool) {
+        let mut r_guard = self.renderer.lock().ok();
+        if let Ok(mut s) = self.state.lock() {
+            let prev_mode = s.video_render_mode;
+            let prev_sub_item = s.cc_sub_items().get(s.cc_sub_idx).copied();
+            s.native_4k_supported = supported;
+            let clean = if supported && mode == VIDEO_MODE_NATIVE_4K {
+                VIDEO_MODE_NATIVE_4K
+            } else {
+                VIDEO_MODE_STANDARD
+            };
+            s.video_render_mode = clean;
+            if clean != prev_mode {
+                s.video_rendering = false;
+                s.ever_rendered_video = false;
+                s.resume_veil_hold_secs = 0.0;
+                s.aerial_veil.snap(0.0);
+                s.backdrop_filter.reset();
+                if let Some(ren) = r_guard.as_mut().and_then(|g| g.as_mut()) {
+                    ren.reset_video_sample_timer();
+                    ren.clear_last_video_frame();
+                }
+                if s.wallpaper_source == WALLPAPER_AERIAL {
+                    s.wallpaper_alpha.snap(1.0);
+                }
+            }
+            s.just_woke_ui = true;
+            if !supported && s.mode == Mode::ControlCenterPicker && s.picker_kind == PickerKind::VideoMode {
+                s.mode = Mode::ControlCenter;
+            }
+            let new_sub_items = s.cc_sub_items();
+            if s.cc_page == ControlCenterPage::Wallpaper {
+                s.cc_sub_idx = prev_sub_item
+                    .and_then(|prev| new_sub_items.iter().position(|&it| it == prev))
+                    .unwrap_or(0);
+            } else {
+                s.cc_sub_idx = s.cc_sub_idx.min(new_sub_items.len().saturating_sub(1));
+            }
+            s.update_focus_targets();
+        }
+    }
+
+    pub fn set_external_video_rendering(&self, rendering: bool) {
+        let mut r_guard = if rendering {
+            None
+        } else {
+            self.renderer.lock().ok()
+        };
+        if let Ok(mut s) = self.state.lock() {
+            if s.wallpaper_source != WALLPAPER_AERIAL
+                || !s.aerial_installed
+                || s.video_render_mode != VIDEO_MODE_NATIVE_4K
+            {
                 return;
+            }
+            if rendering {
+                s.video_rendering = true;
+                s.ever_rendered_video = true;
+                s.wallpaper_alpha.target = 0.0;
+                if s.resume_veil_hold_secs <= 0.0 {
+                    s.aerial_veil.target = 0.0;
+                }
+                s.just_woke_ui = true;
+            } else {
+                s.video_rendering = false;
+                s.resume_veil_hold_secs = 0.0;
+                s.backdrop_filter.reset();
+                if let Some(ren) = r_guard.as_mut().and_then(|g| g.as_mut()) {
+                    ren.reset_video_sample_timer();
+                }
+                s.just_woke_ui = true;
+                if s.ever_rendered_video {
+                    // Hold the last video frame instead of flashing the static startup poster.
+                    s.wallpaper_alpha.snap(0.0);
+                    s.aerial_veil.snap(1.0);
+                } else {
+                    s.aerial_veil.snap(0.0);
+                    s.wallpaper_alpha.snap(1.0);
+                }
             }
         }
-        let (full_luma, dock_luma) = compute_frame_luma_summary(rgba, width, height);
-        let (tint, _) = compute_dock_tint_and_clock_shade(rgba, width, height);
+    }
+
+    #[cfg(test)]
+    pub fn submit_backdrop_slice(&self, rgba: &[u8], width: u32, height: u32) -> bool {
+        let Some(needed) = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+        else {
+            return false;
+        };
+        if width == 0 || height == 0 || rgba.len() < needed {
+            return false;
+        }
+        let slice = &rgba[..needed];
+        if let Ok(s) = self.state.lock() {
+            if s.wallpaper_source == WALLPAPER_STATIC {
+                return false;
+            }
+        }
+        let (full_luma, dock_luma) = compute_frame_luma_summary(slice, width, height);
+        let (tint, _) = compute_dock_tint_and_clock_shade(slice, width, height);
         if let Ok(mut s) = self.state.lock() {
             if s.wallpaper_source == WALLPAPER_STATIC {
-                return;
+                return false;
             }
             match s.backdrop_filter.evaluate(full_luma, dock_luma) {
-                BackdropFilterDecision::HoldCandidate => return,
+                BackdropFilterDecision::HoldCandidate => return false,
                 BackdropFilterDecision::AcceptAfterRejectedGlitch => {
                     s.backdrop_glitch_drops = s.backdrop_glitch_drops.saturating_add(1);
                     info!(
@@ -1309,32 +1514,207 @@ impl Engine {
                 }
                 BackdropFilterDecision::Accept => {}
             }
-            if s.backdrop_staging.len() != rgba.len() {
-                s.backdrop_staging.resize(rgba.len(), 0);
+            if s.backdrop_staging.len() != slice.len() {
+                s.backdrop_staging.resize(slice.len(), 0);
             }
-            s.backdrop_staging.copy_from_slice(rgba);
+            s.backdrop_staging.copy_from_slice(slice);
             s.backdrop_w = width;
             s.backdrop_h = height;
             s.backdrop_dirty = true;
             s.dock_tint.target = tint;
+            true
+        } else {
+            false
         }
+    }
+
+    fn effective_backdrop_defer_secs(&self, s: &SharedState, now_ns: u64) -> f32 {
+        if s.backdrop_defer_secs <= 0.0 {
+            return 0.0;
+        }
+        let elapsed = self
+            .last_frame_ns
+            .lock()
+            .ok()
+            .map(|last| {
+                if *last == 0 || now_ns <= *last {
+                    0.0
+                } else {
+                    ((now_ns - *last) as f64 / 1_000_000_000.0).clamp(0.0, 300.0) as f32
+                }
+            })
+            .unwrap_or(0.0);
+        (s.backdrop_defer_secs - elapsed).max(0.0)
     }
 
     pub fn video_frame(&self, texture: u32, transform: [f32; 16], now: u64) {
         let Ok(mut guard) = self.renderer.lock() else { return };
         let Some(r) = guard.as_mut() else { return };
-        {
+        let (skip_sample, need_heavy) = {
             let Ok(mut s) = self.state.lock() else { return };
-            if s.wallpaper_source != WALLPAPER_AERIAL || !s.aerial_installed { return; }
-            if !unsafe { r.set_video_texture(texture, transform) } { return; }
+            if s.wallpaper_source != WALLPAPER_AERIAL
+                || !s.aerial_installed
+                || s.video_render_mode == VIDEO_MODE_NATIVE_4K
+            {
+                return;
+            }
+            if !unsafe { r.set_video_texture(texture, transform) } {
+                return;
+            }
             if !s.video_rendering {
                 info!("Aerial texture ready on launcher GL surface");
                 s.video_rendering = true;
                 s.wallpaper_alpha.snap(0.0);
             }
+            let skip = (s.mode == Mode::Screensaver && s.screensaver_hide.value >= 0.99)
+                || (r.has_backdrop && self.effective_backdrop_defer_secs(&s, now) > 0.0);
+            let heavy = (s.home_scroll.value / DOCK_SCROLL_DIST).clamp(0.0, 1.0) > 0.005
+                || s.hidden_open.value > 0.005;
+            (skip, heavy)
+        };
+        if skip_sample {
+            return;
         }
-        if let Some((sample, w, h)) = unsafe { r.sample_video(now) } {
-            self.submit_backdrop_slice(sample, w, h);
+        if let Some((sample, w, h)) = unsafe { r.prepare_video_backdrop_sample(now, false, false) } {
+            let (full_luma, dock_luma) = compute_frame_luma_summary(sample, w, h);
+            let (tint, _clock_shade) = compute_dock_tint_and_clock_shade(sample, w, h);
+            let accept = {
+                let Ok(mut s) = self.state.lock() else { return };
+                if s.wallpaper_source != WALLPAPER_AERIAL {
+                    return;
+                }
+                match s.backdrop_filter.evaluate(full_luma, dock_luma) {
+                    BackdropFilterDecision::HoldCandidate => false,
+                    BackdropFilterDecision::AcceptAfterRejectedGlitch => {
+                        s.backdrop_glitch_drops = s.backdrop_glitch_drops.saturating_add(1);
+                        info!(
+                            "Filtered single-frame backdrop brightness glitch (total={})",
+                            s.backdrop_glitch_drops
+                        );
+                        s.dock_tint.target = tint;
+                        true
+                    }
+                    BackdropFilterDecision::Accept => {
+                        s.dock_tint.target = tint;
+                        true
+                    }
+                }
+            };
+            if accept {
+                unsafe {
+                    r.commit_video_backdrop_blur(need_heavy);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn hardware_buffer_backdrop(
+        &self,
+        env_ptr: *mut c_void,
+        hb_obj: *mut c_void,
+        crop_left: i32,
+        crop_top: i32,
+        crop_right: i32,
+        crop_bottom: i32,
+        buf_w: i32,
+        buf_h: i32,
+        now_ns: u64,
+        force_immediate: bool,
+    ) -> bool {
+        let Ok(mut guard) = self.renderer.lock() else { return false };
+        let Some(r) = guard.as_mut() else { return false };
+        if !r.hardware_buffer_backdrop_supported {
+            return false;
+        }
+        let need_heavy = {
+            let Ok(s) = self.state.lock() else { return false };
+            if s.wallpaper_source != WALLPAPER_AERIAL
+                || !s.aerial_installed
+                || s.video_render_mode != VIDEO_MODE_NATIVE_4K
+            {
+                return false;
+            }
+            if (s.mode == Mode::Screensaver && s.screensaver_hide.value >= 0.99)
+                || (!force_immediate
+                    && r.has_backdrop
+                    && self.effective_backdrop_defer_secs(&s, now_ns) > 0.0)
+            {
+                return false;
+            }
+            (s.home_scroll.value / DOCK_SCROLL_DIST).clamp(0.0, 1.0) > 0.005
+                || s.hidden_open.value > 0.005
+        };
+
+        let transform = hardware_buffer_crop_matrix(
+            crop_left,
+            crop_top,
+            crop_right,
+            crop_bottom,
+            buf_w,
+            buf_h,
+        );
+        let hb_tex = unsafe { r.ensure_hb_video_texture() };
+        let bound = match unsafe { BoundHardwareBufferImage::bind(env_ptr, hb_obj, hb_tex) } {
+            Ok(img) => img,
+            Err(e) => {
+                warn!("AHardwareBuffer EGLImage bind failed: {e}");
+                return false;
+            }
+        };
+        if !unsafe { r.set_video_texture(hb_tex, transform) } {
+            return false;
+        }
+        let sample_stats = unsafe {
+            r.prepare_video_backdrop_sample(now_ns, force_immediate, true)
+                .map(|(sample, w, h)| {
+                    (
+                        compute_frame_luma_summary(sample, w, h),
+                        compute_dock_tint_and_clock_shade(sample, w, h),
+                    )
+                })
+        };
+        // `glReadPixels` in prepare_video_backdrop_sample synchronized GPU reads; release EGLImage now.
+        drop(bound);
+
+        let Some(((full_luma, dock_luma), (tint, _clock_shade))) = sample_stats else {
+            return false;
+        };
+        let accept = {
+            let Ok(mut s) = self.state.lock() else { return false };
+            if s.wallpaper_source != WALLPAPER_AERIAL
+                || !s.aerial_installed
+                || s.video_render_mode != VIDEO_MODE_NATIVE_4K
+            {
+                return false;
+            }
+            if force_immediate {
+                s.backdrop_filter.reset();
+            }
+            match s.backdrop_filter.evaluate(full_luma, dock_luma) {
+                BackdropFilterDecision::HoldCandidate => false,
+                BackdropFilterDecision::AcceptAfterRejectedGlitch => {
+                    s.backdrop_glitch_drops = s.backdrop_glitch_drops.saturating_add(1);
+                    info!(
+                        "Filtered single-frame backdrop brightness glitch (total={})",
+                        s.backdrop_glitch_drops
+                    );
+                    s.dock_tint.target = tint;
+                    true
+                }
+                BackdropFilterDecision::Accept => {
+                    s.dock_tint.target = tint;
+                    true
+                }
+            }
+        };
+        if accept {
+            unsafe {
+                r.commit_video_backdrop_blur(need_heavy);
+            }
+            true
+        } else {
+            false
         }
     }
 
@@ -1353,6 +1733,8 @@ impl Engine {
     pub fn on_home_pressed(&self) {
         if let Ok(mut s) = self.state.lock() {
             s.idle_secs = 0.0;
+            s.backdrop_defer_secs = 0.85;
+            s.just_woke_ui = true;
             s.press_down_mode = None;
             s.long_pressed = false;
             if s.mode == Mode::Onboarding {
@@ -1379,6 +1761,17 @@ impl Engine {
     pub fn on_resume(&self) {
         if let Ok(mut s) = self.state.lock() {
             s.idle_secs = 0.0;
+            s.just_woke_ui = true;
+            if s.video_render_mode == VIDEO_MODE_NATIVE_4K
+                && s.wallpaper_source == WALLPAPER_AERIAL
+                && s.aerial_installed
+                && s.ever_rendered_video
+                && (!s.video_rendering || s.aerial_veil.value > 0.5)
+            {
+                s.resume_veil_hold_secs = RESUME_VEIL_HOLD_SECS;
+                s.wallpaper_alpha.snap(0.0);
+                s.aerial_veil.snap(1.0);
+            }
             if s.mode == Mode::Screensaver {
                 s.mode = if s.dock.is_empty() { Mode::Grid } else { Mode::Dock };
                 s.press_down_mode = None;
@@ -1424,6 +1817,8 @@ impl Engine {
                         if repeat_count == 0 {
                             s.mode = if s.dock.is_empty() { Mode::Grid } else { Mode::Dock };
                             s.idle_secs = 0.0;
+                            s.backdrop_defer_secs = 0.85;
+                            s.just_woke_ui = true;
                             s.press_down_mode = None;
                             s.long_pressed = false;
                             s.update_focus_targets();
@@ -1456,6 +1851,8 @@ impl Engine {
             );
         if is_interactive_key && (action == ACTION_DOWN || action == ACTION_UP) {
             s.idle_secs = 0.0;
+            s.backdrop_defer_secs = 0.85;
+            s.just_woke_ui = true;
         }
 
         if action == ACTION_DOWN {
@@ -2183,6 +2580,22 @@ impl Engine {
                             KEY_SELECT_WALLPAPER_AERIAL
                         }
                     }
+                    PickerKind::VideoMode => {
+                        let chosen = if s.picker_idx == 1 {
+                            VIDEO_MODE_NATIVE_4K
+                        } else {
+                            VIDEO_MODE_STANDARD
+                        };
+                        s.mode = Mode::ControlCenter;
+                        s.update_focus_targets();
+                        if chosen == s.video_render_mode {
+                            KEY_CLICK
+                        } else if chosen == VIDEO_MODE_NATIVE_4K {
+                            KEY_SELECT_VIDEO_MODE_NATIVE_4K
+                        } else {
+                            KEY_SELECT_VIDEO_MODE_STANDARD
+                        }
+                    }
                     PickerKind::Rotation => {
                         let chosen_min = match s.picker_idx {
                             0 => 5,
@@ -2238,7 +2651,25 @@ impl Engine {
                             s.update_focus_targets();
                             KEY_PUSH
                         }
+                        Some(WallpaperSubItem::VideoMode) => {
+                            let initial_idx = if s.video_render_mode == VIDEO_MODE_NATIVE_4K { 1 } else { 0 };
+                            s.picker_kind = PickerKind::VideoMode;
+                            s.picker_idx = initial_idx;
+                            s.picker_anchor_y = drawer_y + 98.0 + s.cc_sub_idx as f32 * (52.0 + 8.0);
+                            for i in 0..PICKER_MAX_ITEMS {
+                                s.picker_lit[i].snap(if i == initial_idx { 1.0 } else { 0.0 });
+                                s.picker_dip[i].snap(1.0);
+                            }
+                            if s.picker_open.value < 0.01 {
+                                s.picker_open.snap(0.0);
+                                s.picker_open.velocity = 1.4;
+                            }
+                            s.mode = Mode::ControlCenterPicker;
+                            s.update_focus_targets();
+                            KEY_PUSH
+                        }
                         Some(WallpaperSubItem::InstallAerialViews) => KEY_INSTALL_AERIAL_VIEWS,
+                        Some(WallpaperSubItem::OpenAerialViews) => KEY_OPEN_AERIAL_VIEWS,
                         Some(WallpaperSubItem::NextWallpaper) => KEY_NEXT_AERIAL,
                         Some(WallpaperSubItem::Rotation) => {
                             let initial_idx = match s.aerial_interval_min {
@@ -2330,26 +2761,51 @@ impl Engine {
         KEY_UNHANDLED
     }
 
-    pub fn render_frame(&self, now_ns: u64) {
+    pub fn render_frame(&self, now_ns: u64) -> bool {
         let cpu_start = Instant::now();
-        let dt = {
+        let (raw_dt, idle_dt) = {
             let mut last = self.last_frame_ns.lock().unwrap();
-            let dt = if *last == 0 || now_ns <= *last {
+            let raw_dt = if *last == 0 || now_ns <= *last {
                 1.0 / 60.0
             } else {
-                ((now_ns - *last) as f64 / 1_000_000_000.0).clamp(0.001, 0.05) as f32
+                ((now_ns - *last) as f64 / 1_000_000_000.0).max(0.0) as f32
             };
             *last = now_ns;
-            dt
+            let idle_dt = raw_dt.clamp(0.0, 300.0);
+            (raw_dt, idle_dt)
         };
 
         let mut r_guard = self.renderer.lock().unwrap();
         let Some(r) = r_guard.as_mut() else {
-            return;
+            return false;
         };
 
-        let (pending_tiles, pending_wallpaper, is_static_mode, keep_video_backdrop, video_rendering_now, backdrop_dims, need_heavy, trim_requested) = {
+        let (
+            pending_tiles,
+            pending_wallpaper,
+            is_static_mode,
+            keep_video_backdrop,
+            backdrop_dims,
+            need_heavy,
+            trim_requested,
+            ambient_dt,
+            ui_animating,
+            dock_tint_animating,
+            bg_home_scroll,
+            bg_hidden_open,
+            bg_cc_open,
+            bg_menu_raw,
+            bg_onb_raw,
+            bg_wallpaper_alpha,
+            bg_aerial_veil,
+            bg_video_rendering,
+            bg_video_render_mode,
+            bg_aerial_installed,
+        ) = {
             let mut s = self.state.lock().unwrap();
+            let just_woke = std::mem::take(&mut s.just_woke_ui);
+            let (ambient_dt, ui_dt) = compute_frame_dts(raw_dt, s.display_hz, just_woke);
+
             let mut tiles = Vec::with_capacity(MAX_UPLOADS_PER_FRAME);
             for _ in 0..MAX_UPLOADS_PER_FRAME {
                 if let Some(item) = s.pending_tiles.pop_front() {
@@ -2364,45 +2820,58 @@ impl Engine {
             let trim = std::mem::take(&mut s.trim_requested);
 
             if s.mode == Mode::MoveDock || s.mode == Mode::MoveGrid {
-                s.move_time += dt;
+                s.move_time += ui_dt;
             }
 
-            s.advance_idle(dt);
+            s.advance_idle(idle_dt);
+            s.backdrop_defer_secs = (s.backdrop_defer_secs - idle_dt).max(0.0);
+            let mut veil_hold_active = false;
+            if s.resume_veil_hold_secs > 0.0 {
+                s.resume_veil_hold_secs = (s.resume_veil_hold_secs - ambient_dt).max(0.0);
+                if s.resume_veil_hold_secs <= 0.0 {
+                    if s.video_rendering {
+                        s.aerial_veil.target = 0.0;
+                    }
+                } else {
+                    veil_hold_active = true;
+                }
+            }
 
-            s.dock_scroll.step(dt);
-            s.home_scroll.step(dt);
-            s.hidden_scroll.step(dt);
-            s.hidden_open.step(dt);
-            s.cc_open.step(dt);
-            s.cc_subpage_anim.step(dt);
-            s.picker_open.step(dt);
-            s.menu_open.step(dt);
-            s.screensaver_hide.step(dt);
-            s.onboarding.step_springs(dt);
-            s.dock_tint.step(dt);
-            s.wallpaper_alpha.step(dt);
+            let mut ui_animating = s.dock_scroll.step(ui_dt) || veil_hold_active;
+            ui_animating |= s.home_scroll.step(ui_dt);
+            ui_animating |= s.hidden_scroll.step(ui_dt);
+            ui_animating |= s.hidden_open.step(ui_dt);
+            ui_animating |= s.cc_open.step(ui_dt);
+            ui_animating |= s.cc_subpage_anim.step(ui_dt);
+            ui_animating |= s.picker_open.step(ui_dt);
+            ui_animating |= s.menu_open.step(ui_dt);
+            ui_animating |= s.screensaver_hide.step(ui_dt);
+            ui_animating |= s.onboarding.step_springs(ui_dt);
+            let dock_tint_animating = s.dock_tint.step(ambient_dt);
+            ui_animating |= s.wallpaper_alpha.step(ui_dt);
+            ui_animating |= s.aerial_veil.step(ui_dt);
             let SharedState { dock, grid, hidden, cc_lit, cc_dip, cc_sub_lit, cc_sub_dip, picker_lit, picker_dip, menu_lit, menu_dip, .. } = &mut *s;
             for t in dock.iter_mut().chain(grid.iter_mut()).chain(hidden.iter_mut()) {
-                t.lit.step(dt);
-                t.dip.step(dt);
-                t.tilt_x.step(dt);
-                t.tilt_y.step(dt);
+                ui_animating |= t.lit.step(ui_dt);
+                ui_animating |= t.dip.step(ui_dt);
+                ui_animating |= t.tilt_x.step(ui_dt);
+                ui_animating |= t.tilt_y.step(ui_dt);
             }
             for i in 0..CC_MAX_ITEMS {
-                cc_lit[i].step(dt);
-                cc_dip[i].step(dt);
+                ui_animating |= cc_lit[i].step(ui_dt);
+                ui_animating |= cc_dip[i].step(ui_dt);
             }
             for i in 0..CC_SUB_MAX_ITEMS {
-                cc_sub_lit[i].step(dt);
-                cc_sub_dip[i].step(dt);
+                ui_animating |= cc_sub_lit[i].step(ui_dt);
+                ui_animating |= cc_sub_dip[i].step(ui_dt);
             }
             for i in 0..PICKER_MAX_ITEMS {
-                picker_lit[i].step(dt);
-                picker_dip[i].step(dt);
+                ui_animating |= picker_lit[i].step(ui_dt);
+                ui_animating |= picker_dip[i].step(ui_dt);
             }
             for i in 0..MENU_MAX_ITEMS {
-                menu_lit[i].step(dt);
-                menu_dip[i].step(dt);
+                ui_animating |= menu_lit[i].step(ui_dt);
+                ui_animating |= menu_dip[i].step(ui_dt);
             }
 
             let grid_blur_now = (s.home_scroll.value / DOCK_SCROLL_DIST).clamp(0.0, 1.0);
@@ -2415,7 +2884,28 @@ impl Engine {
                 None
             };
 
-            (tiles, wp, is_static_mode, keep_video_backdrop, s.video_rendering, bg_dims, need_heavy, trim)
+            (
+                tiles,
+                wp,
+                is_static_mode,
+                keep_video_backdrop,
+                bg_dims,
+                need_heavy,
+                trim,
+                ambient_dt,
+                ui_animating,
+                dock_tint_animating,
+                s.home_scroll.value,
+                s.hidden_open.value.clamp(0.0, 1.0),
+                s.cc_open.value.clamp(0.0, 1.0),
+                s.menu_open.value,
+                s.onboarding.open.value,
+                s.wallpaper_alpha.value.clamp(0.0, 1.0),
+                s.aerial_veil.value.clamp(0.0, 1.0),
+                s.video_rendering,
+                s.video_render_mode,
+                s.aerial_installed,
+            )
         };
 
         unsafe {
@@ -2443,10 +2933,10 @@ impl Engine {
                 r.upload_tile_texture(&item.package_name, item.width, item.height, &item.rgba);
             }
 
-            r.step_wallpaper_blend(dt);
+            r.step_wallpaper_blend(ambient_dt);
 
             if r.blur_blend < 1.0 {
-                r.blur_blend = (r.blur_blend + dt / 0.34).min(1.0);
+                r.blur_blend = (r.blur_blend + ambient_dt / 0.45).min(1.0);
                 r.blur_mix_dirty = true;
             }
 
@@ -2454,21 +2944,69 @@ impl Engine {
                 r.ensure_heavy_blur();
             }
 
-            let (grid_blur_check, hidden_open_now, wallpaper_opaque) = self
-                .state
-                .lock()
-                .map(|st| {
-                    let gb = (st.home_scroll.value / DOCK_SCROLL_DIST).clamp(0.0, 1.0);
-                    let ho = st.hidden_open.value.clamp(0.0, 1.0);
-                    let ov = gb.max(ho);
-                    let wa = st.wallpaper_alpha.value.clamp(0.0, 1.0);
-                    (gb, ho, wa >= 0.999 && ov < 0.995 && r.wallpaper_curr.is_some())
-                })
-                .unwrap_or((0.0, 0.0, false));
-            let opaque_overlay = grid_blur_check >= 0.999 || hidden_open_now >= 0.999;
+            let bg_grid_blur = (bg_home_scroll / DOCK_SCROLL_DIST).clamp(0.0, 1.0);
+            let bg_overlay_open = bg_grid_blur.max(bg_hidden_open);
+            let wallpaper_opaque = bg_wallpaper_alpha >= 0.999
+                && bg_overlay_open < 0.995
+                && r.wallpaper_curr.is_some();
+            let external_4k_active = bg_video_render_mode == VIDEO_MODE_NATIVE_4K
+                && !is_static_mode
+                && bg_aerial_installed;
+            let internal_video_draw = !external_4k_active && bg_video_rendering;
+            let opaque_overlay = bg_grid_blur >= 0.999 || bg_hidden_open >= 0.999;
+            let opaque_veil = external_4k_active && bg_aerial_veil >= 0.999;
+            let transparent_clear =
+                external_4k_active && !opaque_overlay && !wallpaper_opaque && !opaque_veil;
             r.ensure_mixed_blur();
 
-            r.begin_frame(!(opaque_overlay || wallpaper_opaque || video_rendering_now));
+            r.begin_frame(transparent_clear);
+
+            // 1. Draw the wallpaper, dip-to-dark veil, or last decoder image without holding self.state lock.
+            let has_opaque_bg = (wallpaper_opaque && bg_wallpaper_alpha > 0.004)
+                || (opaque_veil && bg_wallpaper_alpha <= 0.004)
+                || (internal_video_draw && bg_wallpaper_alpha <= 0.004);
+            let fold_cc_scrim = has_opaque_bg
+                && bg_overlay_open < 0.995
+                && bg_cc_open > 0.56
+                && bg_home_scroll < 0.5
+                && bg_hidden_open < 0.005
+                && bg_menu_raw <= 0.005
+                && bg_onb_raw <= 0.005;
+            let scrim_split_y = 370.0; // Strictly above Dock glass + shadow (390 - 18 = 372)
+            let (wp_top_dim, wp_dim_cutoff) = if fold_cc_scrim {
+                (1.0 - 0.30 * bg_cc_open, scrim_split_y / CANVAS_H)
+            } else {
+                (1.0, 0.0)
+            };
+            if bg_wallpaper_alpha > 0.004 && (external_4k_active || bg_overlay_open < 0.995) {
+                let t = r.wallpaper_blend.clamp(0.0, 1.0);
+                let ease = t * t * (3.0 - 2.0 * t);
+                if let Some(wp_tex) = r.wallpaper_curr.as_ref() {
+                    r.draw_wallpaper(
+                        r.wallpaper_prev.as_ref(),
+                        wp_tex,
+                        ease,
+                        bg_wallpaper_alpha,
+                        wallpaper_opaque,
+                        wp_top_dim,
+                        wp_dim_cutoff,
+                    );
+                }
+            } else if external_4k_active && bg_aerial_veil > 0.004 {
+                if !r.draw_last_video_frame(bg_aerial_veil, opaque_veil, wp_top_dim, wp_dim_cutoff) {
+                    r.draw_solid_rect(
+                        [0.0, 0.0, CANVAS_W, CANVAS_H],
+                        [0.04, 0.045, 0.06, bg_aerial_veil],
+                    );
+                }
+            } else if internal_video_draw && bg_overlay_open < 0.995 {
+                r.draw_video(false, wp_top_dim, wp_dim_cutoff);
+            }
+
+            // 2. Frosted/smoked backdrop fading in smoothly as the unified sheet scrolls up.
+            if bg_grid_blur > 0.005 && bg_hidden_open < 0.995 {
+                r.draw_fast_backdrop(0.46, bg_grid_blur, bg_grid_blur >= 0.999);
+            }
 
             let s = self.state.lock().unwrap();
             if !r.glyphs_prewarmed {
@@ -2491,7 +3029,6 @@ impl Engine {
             let ss_pill_alpha = (1.0 - ss_hide * 1.35).clamp(0.0, 1.0);
             let ss_offset_y = ss_hide * 52.0;
             let ss_pill_offset_y = -ss_hide * 10.0;
-            let wallpaper_alpha = s.wallpaper_alpha.value.clamp(0.0, 1.0);
 
             let dock_tint = s.dock_tint.value;
             let dock_scroll = s.dock_scroll.value;
@@ -2504,32 +3041,25 @@ impl Engine {
             let aerial_interval_min = s.aerial_interval_min;
             let screensaver_delay_sec = s.screensaver_delay_sec;
             let aerial_installed = s.aerial_installed;
+            let video_render_mode = s.video_render_mode;
             let wallpaper_source = s.wallpaper_source;
-            let wallpaper_status = s.wallpaper_status.clone();
+            let wallpaper_status = s.wallpaper_status.as_str();
             let static_pack_count = s.static_pack_count;
             let is_static = wallpaper_source == WALLPAPER_STATIC;
             let is_system_default = s.is_system_default;
             let accessibility_state = s.accessibility_state;
             let display_hz = s.display_hz;
-            let onb_draw = s.onboarding.draw_data(
-                is_system_default,
-                accessibility_state,
-                wallpaper_source,
-                aerial_installed,
-                static_pack_count,
-                wallpaper_status.clone(),
-            );
-            let app_version = s.app_version.clone();
+            let app_version = s.app_version.as_str();
             let update_state = s.update_state;
-            let update_version = s.update_version.clone();
-            let update_subtitle = s.update_subtitle.clone();
+            let update_version = s.update_version.as_str();
+            let update_subtitle = s.update_subtitle.as_str();
             let update_progress = s.update_progress;
             let cc_items = s.cc_items();
             let cc_sub_items = s.cc_sub_items();
             let hidden_count = s.hidden.len();
-            let time_text = s.time_text.clone();
-            let am_pm_text = s.am_pm_text.clone();
-            let date_text = s.date_text.clone();
+            let time_text = s.time_text.as_str();
+            let am_pm_text = s.am_pm_text.as_str();
+            let date_text = s.date_text.as_str();
             let mode = s.mode;
             let move_time = s.move_time;
             let cc_lits: [f32; CC_MAX_ITEMS] = std::array::from_fn(|i| s.cc_lit[i].value);
@@ -2542,63 +3072,14 @@ impl Engine {
             let picker_raw = s.picker_open.value;
             let picker_lits: [f32; PICKER_MAX_ITEMS] = std::array::from_fn(|i| s.picker_lit[i].value);
             let picker_dips: [f32; PICKER_MAX_ITEMS] = std::array::from_fn(|i| s.picker_dip[i].value);
-            let menu_label = s.menu_label.clone();
-            let menu_items: Vec<MenuAction> = s.menu_items.clone();
+            let menu_label = s.menu_label.as_str();
+            let menu_items = s.menu_items.as_slice();
             let menu_lits: [f32; MENU_MAX_ITEMS] = std::array::from_fn(|i| s.menu_lit[i].value);
             let menu_dips: [f32; MENU_MAX_ITEMS] = std::array::from_fn(|i| s.menu_dip[i].value);
 
-            let map_tiles = |list: &[TileState]| -> Vec<DrawTile> {
-                list.iter()
-                    .map(|t| DrawTile {
-                        pkg: t.package_name.clone(),
-                        label: t.label.clone(),
-                        lit: t.lit.value,
-                        dip: t.dip.value,
-                        tilt: [t.tilt_x.value, t.tilt_y.value],
-                        accent: t.accent,
-                        fill: t.fill,
-                    })
-                    .collect()
-            };
-            let dock_tiles = map_tiles(&s.dock);
-            let grid_tiles = map_tiles(&s.grid);
-            let hidden_tiles = map_tiles(&s.hidden);
-
-            // 1. Draw the wallpaper or the last decoder image into the same opaque framebuffer as the UI.
-            let fold_cc_scrim = wallpaper_opaque
-                && cc_open > 0.56
-                && home_scroll < 0.5
-                && hidden_open < 0.005
-                && menu_raw <= 0.005
-                && onb_raw <= 0.005;
-            let scrim_split_y = 370.0; // Strictly above Dock glass + shadow (390 - 18 = 372)
-            let (wp_top_dim, wp_dim_cutoff) = if fold_cc_scrim {
-                (1.0 - 0.30 * cc_open, scrim_split_y / CANVAS_H)
-            } else {
-                (1.0, 0.0)
-            };
-            if wallpaper_alpha > 0.004 && overlay_open < 0.995 {
-                let t = r.wallpaper_blend.clamp(0.0, 1.0);
-                let ease = t * t * (3.0 - 2.0 * t);
-                if let Some(wp_tex) = r.wallpaper_curr.as_ref() {
-                    r.draw_wallpaper(
-                        r.wallpaper_prev.as_ref(),
-                        wp_tex,
-                        ease,
-                        wallpaper_alpha,
-                        wallpaper_opaque,
-                        wp_top_dim,
-                        wp_dim_cutoff,
-                    );
-                }
-            } else if s.video_rendering && overlay_open < 0.995 {
-                r.draw_video(false);
-            }
-
-            // 2. Blurred frosted backdrop fading in smoothly as the unified sheet scrolls up.
-            if grid_blur > 0.005 && hidden_open < 0.995 {
-                r.draw_fast_backdrop(0.46, grid_blur, grid_blur >= 0.999);
-            }
+            let dock_tiles = s.dock.as_slice();
+            let grid_tiles = s.grid.as_slice();
+            let hidden_tiles = s.hidden.as_slice();
 
             // 3. Unified tvOS 27 Home Sheet: Liquid Glass Dock + 6-column App Grid on one canvas.
             let moving_dock = mode == Mode::MoveDock;
@@ -2662,7 +3143,7 @@ impl Engine {
                     let cc_occlude_x = if cc_open >= 0.995 { CC_X + 16.0 } else { CANVAS_W + 100.0 };
                     for pass in 0..2 {
                         for (i, t) in dock_tiles.iter().enumerate() {
-                            let is_top = i == dock_idx && t.lit > 0.02;
+                            let is_top = i == dock_idx && t.lit.value > 0.02;
                             if (pass == 0 && is_top) || (pass == 1 && !is_top) {
                                 continue;
                             }
@@ -2684,19 +3165,19 @@ impl Engine {
                                     1.04,
                                 )
                             } else {
-                                (t.tilt, 1.0)
+                                ([t.tilt_x.value, t.tilt_y.value], 1.0)
                             };
                             draw_app_tile(
                                 r,
                                 s.fonts.as_ref(),
-                                &t.pkg,
+                                &t.package_name,
                                 &t.label,
                                 tx,
                                 base_y,
                                 TILE_W,
                                 TILE_H,
-                                t.lit,
-                                t.dip * extra_scale,
+                                t.lit.value,
+                                t.dip.value * extra_scale,
                                 tile_tilt,
                                 t.accent,
                                 t.fill,
@@ -2718,10 +3199,12 @@ impl Engine {
             .clamp(0.0, 1.0);
             if pill_alpha > 0.005 {
                 if let Some(fonts) = s.fonts.as_ref() {
+                    let pill_buf;
                     let pill_str = if am_pm_text.is_empty() {
-                        time_text.clone()
+                        time_text
                     } else {
-                        format!("{time_text} {am_pm_text}")
+                        pill_buf = format!("{time_text} {am_pm_text}");
+                        pill_buf.as_str()
                     };
                     let tw = r.atlas.measure_width_dp(fonts, FontWeight::SemiBold, 13.5, r.scale, &pill_str, 0.0);
                     let has_update = update_state != UPDATE_NONE;
@@ -2920,8 +3403,13 @@ impl Engine {
                         120 => "Tras 2 min",
                         _ => "Solo manual",
                     };
+                    let video_mode_sub = if video_render_mode == VIDEO_MODE_NATIVE_4K {
+                        "4K nativo (2160p)"
+                    } else {
+                        "Estándar (1080p)"
+                    };
                     let source_sub = if is_static {
-                        if wallpaper_status.is_empty() { "Static Pack" } else { wallpaper_status.as_str() }
+                        if wallpaper_status.is_empty() { "Static Pack" } else { wallpaper_status }
                     } else if aerial_installed {
                         "Aerial Views"
                     } else {
@@ -2948,7 +3436,7 @@ impl Engine {
                             FontWeight::SemiBold,
                             38.0,
                             1.0,
-                            &time_text,
+                            time_text,
                             time_x,
                             time_y,
                             -0.6,
@@ -2962,7 +3450,7 @@ impl Engine {
                                 FontWeight::Medium,
                                 14.0,
                                 1.0,
-                                &am_pm_text,
+                                am_pm_text,
                                 time_x + time_w + 5.0,
                                 time_y,
                                 0.0,
@@ -2972,7 +3460,7 @@ impl Engine {
                             );
                         }
                         if !date_text.is_empty() {
-                            let date_str = r.atlas.ellipsize(fonts, FontWeight::Medium, 13.5, r.scale, &date_text, CC_W - 40.0);
+                            let date_str = r.atlas.ellipsize(fonts, FontWeight::Medium, 13.5, r.scale, date_text, CC_W - 40.0);
                             let date_w = r.atlas.measure_width_dp(fonts, FontWeight::Medium, 13.5, r.scale, &date_str, 0.0);
                             r.draw_text(
                                 fonts,
@@ -3013,6 +3501,9 @@ impl Engine {
                         let accessibility_sub = match accessibility_state {
                             ACCESSIBILITY_ACTIVE => "Botón Home activo",
                             ACCESSIBILITY_BLOCKED => "Bloqueado al reiniciar",
+                            ACCESSIBILITY_RESTRICTED if is_system_default => "Opcional · Restringido",
+                            ACCESSIBILITY_RESTRICTED => "Restringido por Android",
+                            _ if is_system_default => "Opcional (Home activo)",
                             _ => "Activar botón Home",
                         };
                         let update_title = match update_state {
@@ -3031,7 +3522,7 @@ impl Engine {
                                     if update_subtitle.is_empty() {
                                         "Pulsa OK para instalar"
                                     } else {
-                                        update_subtitle.as_str()
+                                        update_subtitle
                                     },
                                 ),
                                 ControlCenterItem::WallpaperMenu => ("Fondo de pantalla", source_sub),
@@ -3233,6 +3724,7 @@ impl Engine {
                         for (i, &item) in cc_sub_items.iter().enumerate() {
                             let (raw_title, raw_sub, trailing, is_cta) = match item {
                                 WallpaperSubItem::Source => ("Fuente de fondo", source_sub, Some("⌄"), false),
+                                WallpaperSubItem::VideoMode => ("Modo de vídeo", video_mode_sub, Some("⌄"), false),
                                 WallpaperSubItem::InstallAerialViews => {
                                     ("Instalar Aerial Views", "Abrir en Google Play", Some("›"), true)
                                 }
@@ -3244,6 +3736,9 @@ impl Engine {
                                 ),
                                 WallpaperSubItem::Rotation => ("Rotación automática", rot_sub, Some("⌄"), false),
                                 WallpaperSubItem::Screensaver => ("Salvapantallas", ss_sub, Some("⌄"), false),
+                                WallpaperSubItem::OpenAerialViews => {
+                                    ("Abrir Aerial Views", "Vídeos, escenas y calidad", Some("›"), false)
+                                }
                             };
                             let lit = cc_sub_lits[i].clamp(0.0, 1.0);
                             let bg_focus = lit * (1.0 - 0.78 * picker_dim);
@@ -3383,8 +3878,10 @@ impl Engine {
 
                     let mode_label = if is_static {
                         "Static Pack"
+                    } else if aerial_installed && video_render_mode == VIDEO_MODE_NATIVE_4K {
+                        "4K nativo"
                     } else if aerial_installed {
-                        "4K Aerials"
+                        "Aerial 1080p"
                     } else {
                         "Aerial Views"
                     };
@@ -3418,6 +3915,7 @@ impl Engine {
 
                 let (count, row_h, row_gap): (usize, f32, f32) = match picker_kind {
                     PickerKind::WallpaperSource => (2, 52.0, 6.0),
+                    PickerKind::VideoMode => (2, 52.0, 6.0),
                     PickerKind::Rotation => (4, 38.0, 4.0),
                     PickerKind::Screensaver => (5, 38.0, 4.0),
                 };
@@ -3452,6 +3950,7 @@ impl Engine {
                 if let Some(fonts) = s.fonts.as_ref() {
                     let hdr = match picker_kind {
                         PickerKind::WallpaperSource => "Fuente de fondo",
+                        PickerKind::VideoMode => "Modo de vídeo",
                         PickerKind::Rotation => "Rotación automática",
                         PickerKind::Screensaver => "Salvapantallas",
                     };
@@ -3494,6 +3993,21 @@ impl Engine {
                                     )
                                 } else {
                                     ("Static Pack", Some(static_desc.as_str()), is_static)
+                                }
+                            }
+                            PickerKind::VideoMode => {
+                                if i == 0 {
+                                    (
+                                        "Estándar (1080p)",
+                                        Some("Vídeo 1080p · Máxima compatibilidad"),
+                                        video_render_mode == VIDEO_MODE_STANDARD,
+                                    )
+                                } else {
+                                    (
+                                        "4K nativo (2160p)",
+                                        Some("4K real HDMI · Liquid Glass completo"),
+                                        video_render_mode == VIDEO_MODE_NATIVE_4K,
+                                    )
                                 }
                             }
                             PickerKind::Rotation => match i {
@@ -3700,16 +4214,40 @@ impl Engine {
 
             // 8. First-launch Onboarding Liquid Glass modal.
             if onb_raw > 0.005 {
+                let onb_draw = s.onboarding.draw_data(
+                    is_system_default,
+                    accessibility_state,
+                    wallpaper_source,
+                    aerial_installed,
+                    static_pack_count,
+                    s.wallpaper_status.clone(),
+                );
                 draw_onboarding(r, s.fonts.as_ref(), &onb_draw);
             }
 
             let tex_count = r.tile_textures.len();
             let has_bg = r.has_backdrop;
             let glitch_drops = s.backdrop_glitch_drops;
+            let video_driving = !external_4k_active
+                && s.video_rendering
+                && wallpaper_source == WALLPAPER_AERIAL
+                && overlay_open < 0.995;
+            let ambient_blur_anim = !video_driving && (dock_tint_animating || r.blur_blend < 0.999);
+            let needs_more = ui_animating
+                || ambient_blur_anim
+                || mode == Mode::MoveDock
+                || mode == Mode::MoveGrid
+                || !s.pending_tiles.is_empty()
+                || s.pending_wallpaper.is_some()
+                || s.backdrop_dirty
+                || r.wallpaper_blend < 0.999
+                || r.blur_mix_dirty
+                || update_state == UPDATE_DOWNLOADING;
             drop(s);
 
             let cpu_ms = cpu_start.elapsed().as_secs_f32() * 1000.0;
-            self.record_telemetry(now_ns, dt * 1000.0, cpu_ms, tex_count, has_bg, glitch_drops);
+            self.record_telemetry(now_ns, raw_dt * 1000.0, cpu_ms, tex_count, has_bg, glitch_drops);
+            needs_more
         }
     }
 
@@ -3726,7 +4264,9 @@ impl Engine {
         if tel.window_start_ns == 0 {
             tel.window_start_ns = now_ns;
         }
-        tel.frame_times_ms.push(frame_ms);
+        if frame_ms <= 100.0 {
+            tel.frame_times_ms.push(frame_ms);
+        }
         tel.cpu_times_ms.push(cpu_ms);
         if now_ns.saturating_sub(tel.window_start_ns) >= 5_000_000_000 {
             let n = tel.frame_times_ms.len();
@@ -3750,21 +4290,11 @@ impl Engine {
     }
 }
 
-struct DrawTile {
-    pkg: String,
-    label: String,
-    lit: f32,
-    dip: f32,
-    tilt: [f32; 2],
-    accent: [f32; 3],
-    fill: bool,
-}
-
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_tile_grid(
     r: &mut Renderer,
     fonts: Option<&FontPack>,
-    tiles: &[DrawTile],
+    tiles: &[TileState],
     active_idx: usize,
     top_y: f32,
     row_pitch: f32,
@@ -3779,7 +4309,8 @@ unsafe fn draw_tile_grid(
     let slide_y = (1.0 - open_factor) * 26.0;
     for pass in 0..2 {
         for (i, t) in tiles.iter().enumerate() {
-            let is_top = i == active_idx && t.lit > 0.02;
+            let lit = t.lit.value;
+            let is_top = i == active_idx && lit > 0.02;
             if (pass == 0 && is_top) || (pass == 1 && !is_top) {
                 continue;
             }
@@ -3797,19 +4328,19 @@ unsafe fn draw_tile_grid(
                     1.04,
                 )
             } else {
-                (t.tilt, 1.0)
+                ([t.tilt_x.value, t.tilt_y.value], 1.0)
             };
             draw_app_tile(
                 r,
                 fonts,
-                &t.pkg,
+                &t.package_name,
                 &t.label,
                 tx,
                 ty,
                 TILE_W,
                 TILE_H,
-                t.lit,
-                t.dip * extra_scale,
+                lit,
+                t.dip.value * extra_scale,
                 tile_tilt,
                 t.accent,
                 t.fill,
@@ -3817,7 +4348,7 @@ unsafe fn draw_tile_grid(
                 alpha * move_dim,
             );
             // Smooth per-tile label crossfade driven by each tile's own `lit` spring.
-            if show_label && t.lit > 0.02 {
+            if show_label && lit > 0.02 {
                 if let Some(fonts) = fonts {
                     let label = r.atlas.ellipsize(
                         fonts,
@@ -3828,9 +4359,9 @@ unsafe fn draw_tile_grid(
                         TILE_W + 18.0,
                     );
                     let w = r.atlas.measure_width_dp(fonts, FontWeight::Medium, 13.0, r.scale, &label, 0.0);
-                    let la = t.lit.clamp(0.0, 1.0) * alpha * open_factor;
+                    let la = lit.clamp(0.0, 1.0) * alpha * open_factor;
                     let lx = tx + (TILE_W - w) * 0.5;
-                    let ly = ty + TILE_H + 14.0 + (1.0 - t.lit.clamp(0.0, 1.0)) * -3.0 + TextAtlas::ascent_dp(fonts, FontWeight::Medium, 13.0);
+                    let ly = ty + TILE_H + 14.0 + (1.0 - lit.clamp(0.0, 1.0)) * -3.0 + TextAtlas::ascent_dp(fonts, FontWeight::Medium, 13.0);
                     r.draw_text(
                         fonts,
                         FontWeight::Medium,
@@ -3887,12 +4418,13 @@ unsafe fn draw_app_tile(
     } else {
         match glow_mode {
             1 => (accent, 0.85 * lit * alpha, (0.38 + 0.12 * lit) * alpha, 10.0 + 20.0 * lit, 3.0 + 7.0 * lit, 12.0 + 26.0 * lit),
-            2 => ([1.0, 1.0, 1.0], 0.0, (0.30 + 0.10 * lit) * alpha, 10.0 + 8.0 * lit, 3.0 + 2.0 * lit, 12.0 + 12.0 * lit),
+            2 => ([1.0, 1.0, 1.0], 0.0, (0.38 + 0.08 * lit) * alpha, 10.0 + 8.0 * lit, 3.0 + 2.0 * lit, 12.0 + 12.0 * lit),
             _ => ([1.0, 1.0, 1.0], 0.0, (0.38 + 0.14 * lit) * alpha, 10.0 + 22.0 * lit, 3.0 + 7.0 * lit, 12.0 + 26.0 * lit),
         }
     };
     let glass_specular = if focused && glow_mode != 2 { lit } else { 0.0 };
 
+    let has_full_bleed_tex = fill && r.tile_textures.contains_key(pkg);
     r.draw_sdf_card(&SdfCardParams {
         rect: [sx, sy, sw, sh],
         radius,
@@ -3900,7 +4432,7 @@ unsafe fn draw_app_tile(
         tilt,
         top_color: [0.34, 0.34, 0.38, 0.44 * alpha],
         bot_color: [0.22, 0.22, 0.26, 0.44 * alpha],
-        fill_alpha: 1.0,
+        fill_alpha: if has_full_bleed_tex { 0.0 } else { 1.0 },
         sheen_alpha: 0.10 * glass_specular * alpha,
         rim_bright: 0.52,
         rim_dim: 0.16,
@@ -4221,5 +4753,540 @@ mod screensaver_tests {
         }
         assert_eq!(engine.on_key_event(KEYCODE_DPAD_CENTER, ACTION_DOWN, 0, false), KEY_HANDLED);
         assert_eq!(engine.on_key_event(KEYCODE_DPAD_CENTER, ACTION_UP, 0, false), KEY_CLICK);
+    }
+}
+
+#[cfg(test)]
+mod onboarding_tests {
+    use super::*;
+    use crate::onboarding::OnboardingFocus;
+
+    #[test]
+    fn system_default_focuses_continue_even_when_accessibility_restricted_or_off() {
+        for acc_state in [ACCESSIBILITY_OFF, ACCESSIBILITY_RESTRICTED] {
+            let engine = Engine::new();
+            engine.set_device_status(true, acc_state, 60);
+            engine.set_onboarding_active(true);
+            assert_eq!(
+                engine.state.lock().unwrap().onboarding.focus,
+                OnboardingFocus::ContinueFromDefault,
+            );
+        }
+
+        let engine = Engine::new();
+        engine.set_device_status(false, ACCESSIBILITY_RESTRICTED, 60);
+        engine.set_onboarding_active(true);
+        assert_eq!(
+            engine.state.lock().unwrap().onboarding.focus,
+            OnboardingFocus::DefaultLauncherCard,
+        );
+        engine.set_device_status(true, ACCESSIBILITY_RESTRICTED, 60);
+        assert_eq!(
+            engine.state.lock().unwrap().onboarding.focus,
+            OnboardingFocus::ContinueFromDefault,
+        );
+    }
+
+    #[test]
+    fn restricted_non_default_can_navigate_to_accessibility_card_and_trigger_action() {
+        let engine = Engine::new();
+        engine.set_device_status(false, ACCESSIBILITY_RESTRICTED, 60);
+        engine.set_onboarding_active(true);
+        assert_eq!(
+            engine.state.lock().unwrap().onboarding.focus,
+            OnboardingFocus::DefaultLauncherCard,
+        );
+
+        assert_eq!(engine.on_key_event(KEYCODE_DPAD_RIGHT, ACTION_DOWN, 0, false), KEY_TICK_SMALL);
+        assert_eq!(
+            engine.state.lock().unwrap().onboarding.focus,
+            OnboardingFocus::AccessibilityCard,
+        );
+        assert_eq!(engine.on_key_event(KEYCODE_DPAD_CENTER, ACTION_DOWN, 0, false), KEY_HANDLED);
+        assert_eq!(
+            engine.on_key_event(KEYCODE_DPAD_CENTER, ACTION_UP, 0, false),
+            KEY_OPEN_ACCESSIBILITY,
+        );
+    }
+}
+
+#[cfg(test)]
+mod pacing_tests {
+    use super::*;
+
+    fn step_state_springs(engine: &Engine, dt: f32) -> bool {
+        let mut s = engine.state.lock().unwrap();
+        let mut animating = s.dock_scroll.step(dt);
+        animating |= s.home_scroll.step(dt);
+        animating |= s.hidden_scroll.step(dt);
+        animating |= s.hidden_open.step(dt);
+        animating |= s.cc_open.step(dt);
+        animating |= s.cc_subpage_anim.step(dt);
+        animating |= s.picker_open.step(dt);
+        animating |= s.menu_open.step(dt);
+        animating |= s.screensaver_hide.step(dt);
+        animating |= s.onboarding.step_springs(dt);
+        animating |= s.dock_tint.step(dt);
+        animating |= s.wallpaper_alpha.step(dt);
+        let SharedState { dock, grid, hidden, cc_lit, cc_dip, cc_sub_lit, cc_sub_dip, picker_lit, picker_dip, menu_lit, menu_dip, .. } = &mut *s;
+        for t in dock.iter_mut().chain(grid.iter_mut()).chain(hidden.iter_mut()) {
+            animating |= t.lit.step(dt);
+            animating |= t.dip.step(dt);
+            animating |= t.tilt_x.step(dt);
+            animating |= t.tilt_y.step(dt);
+        }
+        for i in 0..CC_MAX_ITEMS {
+            animating |= cc_lit[i].step(dt);
+            animating |= cc_dip[i].step(dt);
+        }
+        for i in 0..CC_SUB_MAX_ITEMS {
+            animating |= cc_sub_lit[i].step(dt);
+            animating |= cc_sub_dip[i].step(dt);
+        }
+        for i in 0..PICKER_MAX_ITEMS {
+            animating |= picker_lit[i].step(dt);
+            animating |= picker_dip[i].step(dt);
+        }
+        for i in 0..MENU_MAX_ITEMS {
+            animating |= menu_lit[i].step(dt);
+            animating |= menu_dip[i].step(dt);
+        }
+        animating
+    }
+
+    #[test]
+    fn spring_activity_settles_and_reactivates_on_key_event() {
+        let engine = Engine::new();
+        engine.set_apps(
+            vec!["com.example.a".to_string(), "com.example.b".to_string()],
+            vec!["A".to_string(), "B".to_string()],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        );
+        for _ in 0..180 {
+            let _ = step_state_springs(&engine, 1.0 / 60.0);
+        }
+        assert!(!step_state_springs(&engine, 1.0 / 60.0));
+
+        assert_eq!(engine.on_key_event(KEYCODE_DPAD_RIGHT, ACTION_DOWN, 0, false), KEY_TICK);
+        assert!(step_state_springs(&engine, 1.0 / 60.0));
+        for _ in 0..180 {
+            let _ = step_state_springs(&engine, 1.0 / 60.0);
+        }
+        assert!(!step_state_springs(&engine, 1.0 / 60.0));
+    }
+
+    #[test]
+    fn idle_gap_triggers_screensaver_without_teleporting_animation() {
+        let engine = Engine::new();
+        engine.set_prefs(0, true, 5, 15);
+        engine.set_apps(
+            vec!["com.example.a".to_string()],
+            vec!["A".to_string()],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        );
+        // Simulate a 16-second idle gap (raw_dt > 0.1 -> anim_dt=1/60, idle_dt=16.0).
+        let raw_dt = 16.0f32;
+        let anim_dt = if raw_dt > 0.1 { 1.0 / 60.0 } else { raw_dt.clamp(0.001, 0.05) };
+        let idle_dt = raw_dt.clamp(0.0, 300.0);
+        {
+            let mut s = engine.state.lock().unwrap();
+            s.advance_idle(idle_dt);
+            s.backdrop_defer_secs = (s.backdrop_defer_secs - anim_dt).max(0.0);
+            assert_eq!(s.mode, Mode::Screensaver);
+        }
+        let still_animating = step_state_springs(&engine, anim_dt);
+        assert!(still_animating);
+        let hide_val = engine.state.lock().unwrap().screensaver_hide.value;
+        assert!(hide_val > 0.0 && hide_val < 0.2, "unexpected jump: {hide_val}");
+    }
+
+    #[test]
+    fn backdrop_defer_arms_on_key_input_and_decays() {
+        let engine = Engine::new();
+        engine.set_apps(
+            vec!["com.example.a".to_string(), "com.example.b".to_string()],
+            vec!["A".to_string(), "B".to_string()],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        );
+        assert_eq!(engine.state.lock().unwrap().backdrop_defer_secs, 0.0);
+
+        assert_eq!(engine.on_key_event(KEYCODE_DPAD_RIGHT, ACTION_DOWN, 0, false), KEY_TICK);
+        assert!((engine.state.lock().unwrap().backdrop_defer_secs - 0.85).abs() < 1e-5);
+
+        // Partially decay for 25 frames (~0.42s) — still deferred.
+        {
+            let mut s = engine.state.lock().unwrap();
+            for _ in 0..25 {
+                s.backdrop_defer_secs = (s.backdrop_defer_secs - (1.0 / 60.0)).max(0.0);
+            }
+            assert!(s.backdrop_defer_secs > 0.0);
+        }
+
+        // Decay remaining 30 frames (~0.50s) — fully cleared to 0.0.
+        {
+            let mut s = engine.state.lock().unwrap();
+            for _ in 0..30 {
+                s.backdrop_defer_secs = (s.backdrop_defer_secs - (1.0 / 60.0)).max(0.0);
+            }
+            assert_eq!(s.backdrop_defer_secs, 0.0);
+        }
+
+        // Waking from Screensaver also arms backdrop_defer_secs.
+        {
+            let mut s = engine.state.lock().unwrap();
+            s.mode = Mode::Screensaver;
+        }
+        assert_eq!(engine.on_key_event(KEYCODE_DPAD_LEFT, ACTION_DOWN, 0, false), KEY_TICK_SMALL);
+        assert!((engine.state.lock().unwrap().backdrop_defer_secs - 0.85).abs() < 1e-5);
+    }
+
+    #[test]
+    fn backdrop_defer_uses_wall_clock_elapsed_and_idle_dt() {
+        let engine = Engine::new();
+        *engine.last_frame_ns.lock().unwrap() = 1_000_000_000;
+        {
+            let mut s = engine.state.lock().unwrap();
+            s.backdrop_defer_secs = 0.45;
+            assert!((engine.effective_backdrop_defer_secs(&s, 1_200_000_000) - 0.25).abs() < 1e-5);
+            assert_eq!(engine.effective_backdrop_defer_secs(&s, 1_650_000_000), 0.0);
+
+            // A 650 ms idle gap clears remaining defer in one wakeup (unlike clamped ambient_dt).
+            let raw_dt = 0.65f32;
+            let (ambient_dt, _) = compute_frame_dts(raw_dt, 60, false);
+            assert!((ambient_dt - 1.0 / 60.0).abs() < 1e-5);
+            let idle_dt = raw_dt.clamp(0.0, 300.0);
+            s.backdrop_defer_secs = (s.backdrop_defer_secs - idle_dt).max(0.0);
+            assert_eq!(s.backdrop_defer_secs, 0.0);
+        }
+    }
+
+    #[test]
+    fn wake_from_24fps_clamps_ui_dt_to_nominal_frame() {
+        let (ambient_dt, ui_dt) = compute_frame_dts(0.050, 60, true);
+        assert!((ambient_dt - 0.050).abs() < 1e-6);
+        assert!((ui_dt - (1.0 / 60.0)).abs() < 1e-6);
+
+        let (idle_amb, idle_ui) = compute_frame_dts(0.050, 60, false);
+        assert!((idle_amb - 0.050).abs() < 1e-6);
+        assert!((idle_ui - 0.050).abs() < 1e-6);
+    }
+
+    #[test]
+    fn grid_scroll_settles_completely_within_two_seconds() {
+        let engine = Engine::new();
+        let dock_pkgs = vec!["com.example.d0".to_string(), "com.example.d1".to_string()];
+        let dock_labels = vec!["D0".to_string(), "D1".to_string()];
+        let grid_pkgs: Vec<String> = (0..12).map(|i| format!("com.example.g{i}")).collect();
+        let grid_labels: Vec<String> = (0..12).map(|i| format!("G{i}")).collect();
+        engine.set_apps(dock_pkgs, dock_labels, grid_pkgs, grid_labels, vec![], vec![]);
+
+        assert_eq!(engine.on_key_event(KEYCODE_DPAD_DOWN, ACTION_DOWN, 0, false), KEY_TICK);
+        assert_eq!(engine.state.lock().unwrap().mode, Mode::Grid);
+        for _ in 0..120 {
+            let _ = step_state_springs(&engine, 1.0 / 60.0);
+        }
+        assert!(!step_state_springs(&engine, 1.0 / 60.0));
+        let scroll = engine.state.lock().unwrap().home_scroll.value;
+        assert_eq!((scroll - DOCK_SCROLL_DIST).abs(), 0.0, "home_scroll={scroll}");
+    }
+}
+
+#[cfg(test)]
+mod native_4k_video_tests {
+    use super::*;
+
+    fn engine_with_dock() -> Engine {
+        let engine = Engine::new();
+        engine.set_aerial_installed(true);
+        engine.set_apps(
+            vec!["com.example.one".to_string(), "com.example.two".to_string()],
+            vec!["One".to_string(), "Two".to_string()],
+            vec!["com.example.grid".to_string()],
+            vec!["Grid".to_string()],
+            vec![],
+            vec![],
+        );
+        engine
+    }
+
+    #[test]
+    fn cc_sub_items_shows_video_mode_only_when_aerial_and_supported() {
+        let engine = engine_with_dock();
+        engine.set_video_render_mode(VIDEO_MODE_STANDARD, false);
+        assert!(!engine.state.lock().unwrap().cc_sub_items().contains(&WallpaperSubItem::VideoMode));
+
+        engine.set_video_render_mode(VIDEO_MODE_STANDARD, true);
+        let items = engine.state.lock().unwrap().cc_sub_items();
+        assert_eq!(items.get(1), Some(&WallpaperSubItem::VideoMode));
+
+        engine.set_wallpaper_mode(WALLPAPER_STATIC, "Static Pack".to_string(), 8);
+        assert!(!engine.state.lock().unwrap().cc_sub_items().contains(&WallpaperSubItem::VideoMode));
+
+        engine.set_wallpaper_mode(WALLPAPER_AERIAL, "Aerial Views".to_string(), 8);
+        engine.set_aerial_installed(false);
+        assert!(!engine.state.lock().unwrap().cc_sub_items().contains(&WallpaperSubItem::VideoMode));
+    }
+
+    #[test]
+    fn open_aerial_views_item_visibility_and_action_code() {
+        let engine = engine_with_dock();
+        engine.set_video_render_mode(VIDEO_MODE_NATIVE_4K, true);
+        {
+            let s = engine.state.lock().unwrap();
+            let items = s.cc_sub_items();
+            assert_eq!(items.len(), 6);
+            assert_eq!(items.last(), Some(&WallpaperSubItem::OpenAerialViews));
+        }
+
+        // Standard-only (no native 4K) keeps OpenAerialViews as the 5th item.
+        engine.set_video_render_mode(VIDEO_MODE_STANDARD, false);
+        {
+            let s = engine.state.lock().unwrap();
+            let items = s.cc_sub_items();
+            assert_eq!(items.len(), 5);
+            assert_eq!(items.last(), Some(&WallpaperSubItem::OpenAerialViews));
+        }
+
+        // Selecting OpenAerialViews returns KEY_OPEN_AERIAL_VIEWS.
+        {
+            let mut s = engine.state.lock().unwrap();
+            s.mode = Mode::ControlCenter;
+            s.cc_page = ControlCenterPage::Wallpaper;
+            s.cc_sub_idx = s
+                .cc_sub_items()
+                .iter()
+                .position(|&it| it == WallpaperSubItem::OpenAerialViews)
+                .unwrap();
+        }
+        assert_eq!(engine.on_key_event(KEYCODE_DPAD_CENTER, ACTION_DOWN, 0, false), KEY_HANDLED);
+        assert_eq!(
+            engine.on_key_event(KEYCODE_DPAD_CENTER, ACTION_UP, 0, false),
+            KEY_OPEN_AERIAL_VIEWS
+        );
+
+        // Hidden when Static Pack is selected.
+        engine.set_wallpaper_mode(WALLPAPER_STATIC, "Static Pack".to_string(), 8);
+        assert!(!engine.state.lock().unwrap().cc_sub_items().contains(&WallpaperSubItem::OpenAerialViews));
+
+        // Hidden when Aerial Views is not installed (InstallAerialViews shown instead).
+        engine.set_wallpaper_mode(WALLPAPER_AERIAL, "Aerial Views".to_string(), 8);
+        engine.set_aerial_installed(false);
+        let items = engine.state.lock().unwrap().cc_sub_items();
+        assert!(!items.contains(&WallpaperSubItem::OpenAerialViews));
+        assert!(items.contains(&WallpaperSubItem::InstallAerialViews));
+    }
+
+    #[test]
+    fn video_mode_picker_returns_expected_action_codes() {
+        let engine = engine_with_dock();
+        engine.set_video_render_mode(VIDEO_MODE_STANDARD, true);
+        {
+            let mut s = engine.state.lock().unwrap();
+            s.mode = Mode::ControlCenter;
+            s.cc_page = ControlCenterPage::Wallpaper;
+            s.cc_sub_idx = s
+                .cc_sub_items()
+                .iter()
+                .position(|&it| it == WallpaperSubItem::VideoMode)
+                .unwrap();
+        }
+        assert_eq!(engine.on_key_event(KEYCODE_DPAD_CENTER, ACTION_DOWN, 0, false), KEY_HANDLED);
+        assert_eq!(engine.on_key_event(KEYCODE_DPAD_CENTER, ACTION_UP, 0, false), KEY_PUSH);
+        {
+            let s = engine.state.lock().unwrap();
+            assert_eq!(s.mode, Mode::ControlCenterPicker);
+            assert_eq!(s.picker_kind, PickerKind::VideoMode);
+            assert_eq!(s.picker_idx, 0);
+        }
+        // Selecting current mode (Standard) returns KEY_CLICK.
+        assert_eq!(engine.on_key_event(KEYCODE_DPAD_CENTER, ACTION_DOWN, 0, false), KEY_HANDLED);
+        assert_eq!(engine.on_key_event(KEYCODE_DPAD_CENTER, ACTION_UP, 0, false), KEY_CLICK);
+
+        // Selecting Native 4K returns KEY_SELECT_VIDEO_MODE_NATIVE_4K.
+        {
+            let mut s = engine.state.lock().unwrap();
+            s.mode = Mode::ControlCenterPicker;
+            s.picker_kind = PickerKind::VideoMode;
+            s.picker_idx = 1;
+        }
+        assert_eq!(engine.on_key_event(KEYCODE_DPAD_CENTER, ACTION_DOWN, 0, false), KEY_HANDLED);
+        assert_eq!(
+            engine.on_key_event(KEYCODE_DPAD_CENTER, ACTION_UP, 0, false),
+            KEY_SELECT_VIDEO_MODE_NATIVE_4K
+        );
+
+        // Once in Native 4K mode, selecting Standard returns KEY_SELECT_VIDEO_MODE_STANDARD.
+        engine.set_video_render_mode(VIDEO_MODE_NATIVE_4K, true);
+        {
+            let mut s = engine.state.lock().unwrap();
+            s.mode = Mode::ControlCenterPicker;
+            s.picker_kind = PickerKind::VideoMode;
+            s.picker_idx = 0;
+        }
+        assert_eq!(engine.on_key_event(KEYCODE_DPAD_CENTER, ACTION_DOWN, 0, false), KEY_HANDLED);
+        assert_eq!(
+            engine.on_key_event(KEYCODE_DPAD_CENTER, ACTION_UP, 0, false),
+            KEY_SELECT_VIDEO_MODE_STANDARD
+        );
+    }
+
+    #[test]
+    fn external_video_rendering_uses_dark_veil_after_first_frame_and_poster_before() {
+        let engine = engine_with_dock();
+        engine.set_video_render_mode(VIDEO_MODE_NATIVE_4K, true);
+
+        // Before first rendered frame, dropping rendering keeps fallback wallpaper opaque.
+        engine.set_external_video_rendering(false);
+        {
+            let s = engine.state.lock().unwrap();
+            assert!(!s.video_rendering);
+            assert_eq!(s.wallpaper_alpha.value, 1.0);
+            assert_eq!(s.aerial_veil.value, 0.0);
+        }
+
+        // First rendered frame fades out poster and veil.
+        engine.set_external_video_rendering(true);
+        {
+            let s = engine.state.lock().unwrap();
+            assert!(s.video_rendering);
+            assert!(s.ever_rendered_video);
+            assert_eq!(s.wallpaper_alpha.target, 0.0);
+            assert_eq!(s.aerial_veil.target, 0.0);
+        }
+
+        // Subsequent stop uses dip-to-dark veil instead of flashing static poster.
+        engine.set_external_video_rendering(false);
+        let s = engine.state.lock().unwrap();
+        assert!(!s.video_rendering);
+        assert_eq!(s.wallpaper_alpha.value, 0.0);
+        assert_eq!(s.aerial_veil.value, 1.0);
+    }
+
+    #[test]
+    fn on_resume_holds_aerial_veil_across_activity_transition() {
+        let engine = engine_with_dock();
+        engine.set_video_render_mode(VIDEO_MODE_NATIVE_4K, true);
+
+        // Cold start without on_resume clears veil immediately.
+        engine.set_external_video_rendering(true);
+        {
+            let s = engine.state.lock().unwrap();
+            assert_eq!(s.resume_veil_hold_secs, 0.0);
+            assert_eq!(s.aerial_veil.target, 0.0);
+        }
+
+        // Stop + on_resume arms the hold timer and snaps aerial_veil opaque.
+        engine.set_external_video_rendering(false);
+        engine.on_resume();
+        {
+            let s = engine.state.lock().unwrap();
+            assert_eq!(s.resume_veil_hold_secs, RESUME_VEIL_HOLD_SECS);
+            assert_eq!(s.aerial_veil.value, 1.0);
+            assert_eq!(s.aerial_veil.target, 1.0);
+            assert_eq!(s.wallpaper_alpha.value, 0.0);
+        }
+
+        // Restoring the 4K snapshot while hold is active keeps aerial_veil opaque.
+        engine.set_external_video_rendering(true);
+        {
+            let s = engine.state.lock().unwrap();
+            assert!(s.video_rendering);
+            assert!(s.resume_veil_hold_secs > 0.0);
+            assert_eq!(s.aerial_veil.target, 1.0);
+        }
+
+        // Once the hold expires, the next tick starts fading aerial_veil out.
+        {
+            let mut s = engine.state.lock().unwrap();
+            let dt = RESUME_VEIL_HOLD_SECS + 0.01;
+            s.resume_veil_hold_secs = (s.resume_veil_hold_secs - dt).max(0.0);
+            if s.resume_veil_hold_secs <= 0.0 && s.video_rendering {
+                s.aerial_veil.target = 0.0;
+            }
+            assert_eq!(s.resume_veil_hold_secs, 0.0);
+            assert_eq!(s.aerial_veil.target, 0.0);
+        }
+    }
+
+    #[test]
+    fn unsupported_flag_reverts_to_standard_and_closes_video_mode_picker() {
+        let engine = engine_with_dock();
+        engine.set_video_render_mode(VIDEO_MODE_NATIVE_4K, true);
+        {
+            let mut s = engine.state.lock().unwrap();
+            s.mode = Mode::ControlCenterPicker;
+            s.picker_kind = PickerKind::VideoMode;
+        }
+        engine.set_video_render_mode(VIDEO_MODE_NATIVE_4K, false);
+        let s = engine.state.lock().unwrap();
+        assert_eq!(s.video_render_mode, VIDEO_MODE_STANDARD);
+        assert!(!s.native_4k_supported);
+        assert_eq!(s.mode, Mode::ControlCenter);
+    }
+
+    #[test]
+    fn needs_backdrop_sample_gates_by_mode_source_and_surface_coverage() {
+        let engine = engine_with_dock();
+        // Standard 1080p uses SurfaceTexture video_frame directly, never HardwareBuffer polling.
+        engine.set_video_render_mode(VIDEO_MODE_STANDARD, true);
+        assert!(!engine.needs_backdrop_sample());
+
+        // Native 4K on Dock requires backdrop samples.
+        engine.set_video_render_mode(VIDEO_MODE_NATIVE_4K, true);
+        assert!(engine.needs_backdrop_sample());
+
+        // Hidden Screensaver skips sampling.
+        {
+            let mut s = engine.state.lock().unwrap();
+            s.mode = Mode::Screensaver;
+            s.screensaver_hide.snap(0.5);
+        }
+        assert!(engine.needs_backdrop_sample());
+        {
+            let mut s = engine.state.lock().unwrap();
+            s.screensaver_hide.snap(1.0);
+        }
+        assert!(!engine.needs_backdrop_sample());
+
+        // Fully covered App Grid skips sampling.
+        {
+            let mut s = engine.state.lock().unwrap();
+            s.mode = Mode::Grid;
+            s.screensaver_hide.snap(0.0);
+            s.home_scroll.snap(DOCK_SCROLL_DIST);
+        }
+        assert!(!engine.needs_backdrop_sample());
+
+        // Fully covered Hidden Apps overlay skips sampling.
+        {
+            let mut s = engine.state.lock().unwrap();
+            s.mode = Mode::Hidden;
+            s.home_scroll.snap(0.0);
+            s.hidden_open.snap(1.0);
+        }
+        assert!(!engine.needs_backdrop_sample());
+
+        // Static wallpaper mode skips sampling.
+        {
+            let mut s = engine.state.lock().unwrap();
+            s.mode = Mode::Dock;
+            s.hidden_open.snap(0.0);
+        }
+        engine.set_wallpaper_mode(WALLPAPER_STATIC, "Static Pack".to_string(), 8);
+        assert!(!engine.needs_backdrop_sample());
+
+        // Uninstalled Aerial Views skips sampling.
+        engine.set_wallpaper_mode(WALLPAPER_AERIAL, "Aerial Views".to_string(), 8);
+        engine.set_aerial_installed(false);
+        assert!(!engine.needs_backdrop_sample());
     }
 }

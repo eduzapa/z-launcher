@@ -1,9 +1,9 @@
 use crate::engine::{
-    ACCESSIBILITY_ACTIVE, ACCESSIBILITY_BLOCKED, CANVAS_H, CANVAS_W, KEYCODE_BACK,
-    KEYCODE_DPAD_DOWN, KEYCODE_DPAD_LEFT, KEYCODE_DPAD_RIGHT, KEYCODE_DPAD_UP, KEY_BACK, KEY_BUMP,
-    KEY_CLICK, KEY_DEFAULT_LAUNCHER, KEY_HANDLED, KEY_INSTALL_AERIAL_VIEWS, KEY_OPEN_ACCESSIBILITY,
-    KEY_PUSH, KEY_SELECT_WALLPAPER_AERIAL, KEY_SELECT_WALLPAPER_STATIC, KEY_TICK_SMALL,
-    WALLPAPER_AERIAL, WALLPAPER_STATIC,
+    ACCESSIBILITY_ACTIVE, ACCESSIBILITY_BLOCKED, ACCESSIBILITY_RESTRICTED, CANVAS_H, CANVAS_W,
+    KEYCODE_BACK, KEYCODE_DPAD_DOWN, KEYCODE_DPAD_LEFT, KEYCODE_DPAD_RIGHT, KEYCODE_DPAD_UP,
+    KEY_BACK, KEY_BUMP, KEY_CLICK, KEY_DEFAULT_LAUNCHER, KEY_HANDLED, KEY_INSTALL_AERIAL_VIEWS,
+    KEY_OPEN_ACCESSIBILITY, KEY_PUSH, KEY_SELECT_WALLPAPER_AERIAL, KEY_SELECT_WALLPAPER_STATIC,
+    KEY_TICK_SMALL, WALLPAPER_AERIAL, WALLPAPER_STATIC,
 };
 use crate::math::Spring;
 use crate::renderer::{GlassParams, Renderer, SdfCardParams};
@@ -78,15 +78,14 @@ enum BadgeTone {
     Green,
     Amber,
     Blue,
+    Muted,
 }
 
 fn initial_s1_focus(is_system_default: bool, is_accessibility_enabled: bool) -> (OnboardingFocus, usize) {
-    if is_system_default && is_accessibility_enabled {
+    if is_system_default || is_accessibility_enabled {
         (OnboardingFocus::ContinueFromDefault, 2)
-    } else if !is_system_default {
-        (OnboardingFocus::DefaultLauncherCard, 0)
     } else {
-        (OnboardingFocus::AccessibilityCard, 1)
+        (OnboardingFocus::DefaultLauncherCard, 0)
     }
 }
 
@@ -162,17 +161,18 @@ impl OnboardingState {
         }
     }
 
-    pub fn step_springs(&mut self, dt: f32) {
-        self.open.step(dt);
-        self.step_anim.step(dt);
+    pub fn step_springs(&mut self, dt: f32) -> bool {
+        let mut active = self.open.step(dt);
+        active |= self.step_anim.step(dt);
         for i in 0..3 {
-            self.s1_lit[i].step(dt);
-            self.s1_dip[i].step(dt);
+            active |= self.s1_lit[i].step(dt);
+            active |= self.s1_dip[i].step(dt);
         }
         for i in 0..5 {
-            self.s2_lit[i].step(dt);
-            self.s2_dip[i].step(dt);
+            active |= self.s2_lit[i].step(dt);
+            active |= self.s2_dip[i].step(dt);
         }
+        active
     }
 
     pub fn on_press_down(&mut self) {
@@ -209,7 +209,7 @@ impl OnboardingState {
         if is_system_default && is_accessibility_enabled {
             self.focus = OnboardingFocus::ContinueFromDefault;
         } else if is_system_default && self.focus == OnboardingFocus::DefaultLauncherCard {
-            self.focus = OnboardingFocus::AccessibilityCard;
+            self.focus = OnboardingFocus::ContinueFromDefault;
         } else if is_accessibility_enabled && self.focus == OnboardingFocus::AccessibilityCard {
             self.focus = OnboardingFocus::ContinueFromDefault;
         }
@@ -584,6 +584,10 @@ pub(crate) unsafe fn draw_onboarding(
         let is_acc_active = d.accessibility_state == ACCESSIBILITY_ACTIVE;
         let sub_text = if d.is_system_default && is_acc_active {
             "Todo listo: Z-Launcher está configurado en el sistema y en Accesibilidad. Pulsa Continuar para elegir tus fondos."
+        } else if d.is_system_default {
+            "Todo listo: Z-Launcher ya es tu launcher predeterminado. Accesibilidad es opcional; pulsa Continuar para elegir fondos."
+        } else if d.accessibility_state == ACCESSIBILITY_RESTRICTED {
+            "Android 13+ restringe Accesibilidad en APKs locales. Prueba el selector del sistema o desbloquéala por ADB."
         } else {
             "Establece Z-Launcher como inicio y activa Accesibilidad si el botón Home del mando sigue abriendo el menú del TV."
         };
@@ -637,6 +641,24 @@ pub(crate) unsafe fn draw_onboarding(
                 BadgeTone::Amber,
                 "El sistema bloqueó el servicio al reiniciar. Permite el inicio automático o reactívalo.",
                 "Pulsa OK para reactivar",
+            ),
+            ACCESSIBILITY_RESTRICTED if d.is_system_default => (
+                "Opcional",
+                BadgeTone::Muted,
+                "Ya eres launcher del sistema. Además, Android 13+ restringe este APK local.",
+                "OK para ver cómo desbloquear",
+            ),
+            ACCESSIBILITY_RESTRICTED => (
+                "Restringido TV",
+                BadgeTone::Amber,
+                "Android 13+ bloquea Accesibilidad en APKs locales. Desbloquéala por ADB o adb install.",
+                "OK para ver cómo desbloquear",
+            ),
+            _ if d.is_system_default => (
+                "Opcional",
+                BadgeTone::Muted,
+                "No hace falta: el sistema ya abre Z-Launcher al pulsar el botón Home.",
+                "Opcional · OK para abrir",
             ),
             _ => (
                 "Recomendado TV",
@@ -923,6 +945,12 @@ fn badge_colors(tone: BadgeTone, lit: f32) -> ([f32; 4], [f32; 4]) {
             [0.66, 0.86, 1.00, 0.96],
             [0.04, 0.30, 0.68, 0.98],
         ),
+        BadgeTone::Muted => (
+            [1.00, 1.00, 1.00, 0.14],
+            [0.10, 0.12, 0.16, 0.10],
+            [1.00, 1.00, 1.00, 0.78],
+            [0.24, 0.27, 0.34, 0.92],
+        ),
     };
     (
         [
@@ -1132,13 +1160,14 @@ unsafe fn draw_source_card(
             (0.58 + 0.16 * lit) * alpha,
         ]
     };
+    let fitted_footer = r.atlas.ellipsize(fonts, FontWeight::SemiBold, 11.5, r.scale, footer_text, inner_w);
     let footer_y = cy + (146.0 + TextAtlas::ascent_dp(fonts, FontWeight::SemiBold, 11.5) * 0.82) * total_scale;
     r.draw_text(
         fonts,
         FontWeight::SemiBold,
         11.5,
         total_scale,
-        footer_text,
+        &fitted_footer,
         tx,
         footer_y,
         0.0,

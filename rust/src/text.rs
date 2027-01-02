@@ -54,9 +54,14 @@ impl FontPack {
     }
 }
 
+const TEXT_VBO_CAP_FLOATS: usize = 16_384; // 64 KB streaming VBO
+
 pub struct TextAtlas {
     tex: GLuint,
     vbo: GLuint,
+    vbo_cap_floats: usize,
+    vbo_offset_floats: usize,
+    vbo_orphaned: bool,
     verts: Vec<f32>,
     atlas_w: u32,
     atlas_h: u32,
@@ -71,9 +76,19 @@ impl TextAtlas {
         let tex = create_alpha_texture(atlas_w, atlas_h);
         let mut vbo = 0;
         glGenBuffers(1, &mut vbo);
+        glBindBuffer(GL_ARRAY_BUFFER, vbo);
+        glBufferData(
+            GL_ARRAY_BUFFER,
+            (TEXT_VBO_CAP_FLOATS * std::mem::size_of::<f32>()) as GLsizeiptr,
+            std::ptr::null(),
+            GL_STREAM_DRAW,
+        );
         Self {
             tex,
             vbo,
+            vbo_cap_floats: TEXT_VBO_CAP_FLOATS,
+            vbo_offset_floats: 0,
+            vbo_orphaned: false,
             verts: Vec::with_capacity(128 * 24),
             atlas_w,
             atlas_h,
@@ -82,6 +97,11 @@ impl TextAtlas {
             row_h: 0,
             glyphs: HashMap::with_capacity(256),
         }
+    }
+
+    pub unsafe fn begin_frame(&mut self) {
+        self.vbo_offset_floats = 0;
+        self.vbo_orphaned = false;
     }
 
     pub fn texture(&self) -> GLuint {
@@ -361,14 +381,45 @@ impl TextAtlas {
             return false;
         }
 
-        let vert_count = (self.verts.len() / 4) as GLsizei;
+        let n_floats = self.verts.len();
+        let vert_count = (n_floats / 4) as GLsizei;
         glBindBuffer(GL_ARRAY_BUFFER, self.vbo);
-        glBufferData(
-            GL_ARRAY_BUFFER,
-            (self.verts.len() * std::mem::size_of::<f32>()) as GLsizeiptr,
-            self.verts.as_ptr() as *const c_void,
-            GL_STREAM_DRAW,
-        );
+        if !self.vbo_orphaned {
+            glBufferData(
+                GL_ARRAY_BUFFER,
+                (self.vbo_cap_floats * std::mem::size_of::<f32>()) as GLsizeiptr,
+                std::ptr::null(),
+                GL_STREAM_DRAW,
+            );
+            self.vbo_orphaned = true;
+        }
+        let first_vert = if self.vbo_offset_floats + n_floats <= self.vbo_cap_floats {
+            glBufferSubData(
+                GL_ARRAY_BUFFER,
+                (self.vbo_offset_floats * std::mem::size_of::<f32>()) as GLintptr,
+                (n_floats * std::mem::size_of::<f32>()) as GLsizeiptr,
+                self.verts.as_ptr() as *const c_void,
+            );
+            let start = (self.vbo_offset_floats / 4) as GLint;
+            self.vbo_offset_floats += n_floats;
+            start
+        } else {
+            self.vbo_cap_floats = self.vbo_cap_floats.max(n_floats);
+            glBufferData(
+                GL_ARRAY_BUFFER,
+                (self.vbo_cap_floats * std::mem::size_of::<f32>()) as GLsizeiptr,
+                std::ptr::null(),
+                GL_STREAM_DRAW,
+            );
+            glBufferSubData(
+                GL_ARRAY_BUFFER,
+                0,
+                (n_floats * std::mem::size_of::<f32>()) as GLsizeiptr,
+                self.verts.as_ptr() as *const c_void,
+            );
+            self.vbo_offset_floats = n_floats;
+            0
+        };
         glEnableVertexAttribArray(0);
         glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, std::ptr::null());
         glEnableVertexAttribArray(1);
@@ -377,12 +428,12 @@ impl TextAtlas {
         if shadow_alpha > 0.005 {
             glUniform2f(loc_offset, 0.0, shadow_offset_y);
             glUniform4f(loc_color, 0.0, 0.0, 0.0, shadow_alpha * color[3]);
-            glDrawArrays(GL_TRIANGLES, 0, vert_count);
+            glDrawArrays(GL_TRIANGLES, first_vert, vert_count);
         }
 
         glUniform2f(loc_offset, 0.0, 0.0);
         glUniform4f(loc_color, color[0], color[1], color[2], color[3]);
-        glDrawArrays(GL_TRIANGLES, 0, vert_count);
+        glDrawArrays(GL_TRIANGLES, first_vert, vert_count);
         true
     }
 

@@ -31,7 +31,25 @@ Ultra-light Apple TV (**tvOS 27 Liquid Glass**) launcher for **Android TV / Goog
 
 1. Download the universal APK from the [Releases](https://github.com/eduzapa/z-launcher/releases) page and install it on your TV / box using a file manager or ADB.
 2. *(Optional, for live video wallpapers)* Install [Aerial Views](https://github.com/theothernt/AerialViews).
-3. *(To make the remote's Home button open Z-Launcher on Google TV / Android TV without ADB)* Open **Z-Launcher** → press **Up** to open **Control Center** → **Launcher por defecto** → enable **Z-Launcher (Botón Home)** in Accessibility.
+3. *(To make the remote's Home button open Z-Launcher on Google TV / Android TV)* Open **Z-Launcher** → press **Up** to open **Control Center** → use **Launcher por defecto** first. If the TV still opens the stock Home screen, use **Accesibilidad (Home)** and enable **Z-Launcher (Botón Home)** in Accessibility. Accessibility is optional when Z-Launcher is already the active system Home launcher.
+
+### Sideloading on Android 13 / 14+ Google TV (e.g., Xiaomi TV Box S 3rd Gen)
+
+Installing a local APK via a file manager, LocalSend, or browser triggers two Google protections on Android 13/14+:
+
+1. **Google Play Protect**: Play Protect may warn about or block sideloaded APKs outside the Play Store (especially apps declaring an Accessibility Service and self-update install permission). Tap **Install anyway**, temporarily disable Play Protect during installation, or install via ADB.
+2. **Restricted Settings (`ACCESS_RESTRICTED_SETTINGS`)**: Android marks local-file APKs (`PACKAGE_SOURCE_LOCAL_FILE`) as restricted, and many Google TV `TvSettings` builds silently bounce the Accessibility toggle back off without showing an **Allow restricted settings** option in App Info.
+
+To avoid or fix Restricted Settings:
+
+1. **Recommended**: Install over ADB instead of from a local file:
+   ```bash
+   adb install z-launcher-v<version>-universal.apk
+   ```
+2. **If already installed from a local file**: Unlock the app op via ADB:
+   ```bash
+   adb shell appops set com.eduzapa.zlauncher ACCESS_RESTRICTED_SETTINGS allow
+   ```
 
 The first release signed with the distribution key is `0.3.0-alpha`. If you installed `0.2.0-alpha` or an earlier debug-signed build, uninstall it before installing the distribution-signed APK. This one-time reinstall clears local settings. Later GitHub releases signed with the distribution key can be installed from the launcher's Control Center.
 
